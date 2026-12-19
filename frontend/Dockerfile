@@ -4,7 +4,7 @@
 # see docs/DEPLOY.md for why that means the API base URL/Clerk key must
 # be passed as --build-arg, not a runtime env var).
 
-FROM node:22.11.0-slim@sha256:f035ba7ffee18f67200e2eb8018e0f13c954ec16338f264940f701997e3c12da AS builder
+FROM node:26.15.0-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS builder
 
 WORKDIR /app
 COPY package.json package-lock.json ./

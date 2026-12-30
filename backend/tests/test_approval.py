@@ -111,6 +111,40 @@ def test_edit_and_recheck_reruns_compliance_engine(api_client, fake_db, monkeypa
     assert len(fake_db.briefingrevision.created) == 1
 
 
+def test_edit_increments_revision_index_past_existing_max_no_collision(api_client, fake_db, monkeypatch):
+    import api
+    from compliance.verdict import CombinedVerdict
+
+    existing_rev = type(
+        "Rev",
+        (),
+        {
+            "revisionIndex": 1,
+            "content": "v1",
+            "violations": [],
+            "criticModel": "m",
+            "isCompliant": False,
+            "createdAt": fake_db.briefing._rows[0].createdAt
+            if fake_db.briefing._rows
+            else __import__("datetime").datetime(2026, 11, 12, tzinfo=__import__("datetime").timezone.utc),
+        },
+    )()
+    fake_db.clientprofile._store["c1"] = FakeClientProfile("c1", clerkUserId="owner-A")
+    fake_db.briefing._rows.append(
+        FakeBriefing("b1", "c1", status="needs_human_review", revisions=[existing_rev], revisionCount=1)
+    )
+    monkeypatch.setattr(
+        api.compliance_verdict,
+        "evaluate",
+        lambda draft, run_id=None: CombinedVerdict(compliant=True, violations=[], critic_model="rules+fake"),
+    )
+    client = api_client(user_id="owner-A")
+
+    res = client.patch("/api/briefings/b1", json={"content": "Revised compliant draft."})
+    assert res.status_code == 200
+    assert fake_db.briefingrevision.created[0]["revisionIndex"] == 2
+
+
 def test_edit_cannot_touch_a_finalized_briefing(api_client, fake_db):
     _seed_client_and_briefing(fake_db, status="approved")
     client = api_client(user_id="owner-A")

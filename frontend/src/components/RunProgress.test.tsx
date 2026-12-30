@@ -76,4 +76,17 @@ describe('RunProgress', () => {
     render(<RunProgress runId="run-3" onDone={vi.fn()} />);
     expect(screen.getByText('Waiting for the run to start…')).toBeInTheDocument();
   });
+
+  it('deduplicates replayed node events with the same seq', async () => {
+    render(<RunProgress runId="run-dedup" onDone={vi.fn()} />);
+    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    const es = FakeEventSource.instances[0];
+
+    act(() => {
+      es.emit({ seq: 1, type: 'node', node: 'supervisor', reason: 'no research yet', ts: 'now' }, '1');
+      es.emit({ seq: 1, type: 'node', node: 'supervisor', reason: 'no research yet', ts: 'now' }, '1');
+    });
+
+    expect(screen.getAllByText('Supervisor')).toHaveLength(1);
+  });
 });

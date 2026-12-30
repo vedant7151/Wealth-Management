@@ -172,3 +172,40 @@ def test_sse_stream_heartbeats_while_waiting(monkeypatch):
     first_chunk = next(gen)
     assert first_chunk == ": heartbeat\n\n"
     gen.close()
+
+
+def test_sse_stream_emits_terminal_done_from_db_when_channel_missing():
+    run_id = "test-run-db-fallback"
+    runs._channels.pop(run_id, None)
+
+    fake_row = type(
+        "Row",
+        (),
+        {"status": "success", "durationMs": 420, "briefingId": "b-db", "errorCode": None},
+    )()
+
+    class FakeRunLog:
+        def find_unique(self, where):
+            assert where == {"id": run_id}
+            return fake_row
+
+    fake_db = type("DB", (), {"runlog": FakeRunLog()})()
+    chunks = list(runs.sse_stream(run_id, last_event_id=2, db=fake_db))
+    assert len(chunks) == 1
+    assert '"type": "done"' in chunks[0]
+    assert '"briefing_id": "b-db"' in chunks[0]
+    assert run_id not in runs._channels
+
+
+def test_evict_expired_channels_removes_only_old_unsubscribed_done_channels(monkeypatch):
+    monkeypatch.setattr(runs, "CHANNEL_TTL_SECONDS", 10)
+    old_id = "test-evict-old"
+    fresh_id = "test-evict-fresh"
+    runs.publish(old_id, "done", status="success", duration_ms=1, briefing_id=None, error_code=None)
+    runs.publish(fresh_id, "done", status="success", duration_ms=1, briefing_id=None, error_code=None)
+    runs._channels[old_id].done_at = time.time() - 20
+
+    runs._evict_expired_channels()
+    assert old_id not in runs._channels
+    assert fresh_id in runs._channels
+    runs._channels.pop(fresh_id, None)

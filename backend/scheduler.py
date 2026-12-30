@@ -1,13 +1,21 @@
 import datetime
+import logging
+import time
+import uuid
 
 import fastapi
 import inngest
 from agent import app, new_input_state, close_db
 from inngest.fast_api import serve
 
+from logging_config import configure_logging
+import ratelimit
 import retention
 import runs
 import settings as settings_module
+
+configure_logging()
+logger = logging.getLogger("scheduler")
 
 # Initialize the Inngest client
 inngest_client = inngest.Inngest(app_id="wealth-agent")
@@ -21,10 +29,22 @@ def run_agent(profile: dict, run_log_id: str) -> str:
     try:
         for output in app.stream(input_state):
             for key, value in output.items():
-                print(f"Finished node for {profile['id']}: {key}")
+                logger.info(
+                    "Finished node for %s: %s",
+                    profile["id"],
+                    key,
+                    extra={"run_id": run_log_id, "client_id": profile["id"], "node": key},
+                )
                 if value:
                     accumulated.update(value)
                 timeline.append({"node": key, "reason": (value or {}).get("reason")})
+        try:
+            from agent import get_db
+            from prisma import Json
+
+            get_db().runlog.update(where={"id": run_log_id}, data={"nodeTimeline": Json(timeline)})
+        except Exception:  # noqa: BLE001
+            logger.debug("Could not persist nodeTimeline for run %s", run_log_id, exc_info=True)
     finally:
         close_db()
 
@@ -67,43 +87,65 @@ async def run_all_clients(profiles: list, step: inngest.Step, db=None) -> dict:
 
     for p in profiles:
         idempotency_key = _idempotency_key(p["id"])
+        run_log = None
 
         if db is not None:
-            existing = db.runlog.find_many(where={"idempotencyKey": idempotency_key}, take=1)
-            if existing and str(existing[0].status) != "failed":
-                skipped.append({"client_id": p["id"], "run_id": existing[0].id})
+            claim_key = f"cron:{idempotency_key}"
+            claim_owner = str(uuid.uuid4())
+            if not ratelimit.try_lock(claim_key, ttl_seconds=60, owner=claim_owner):
+                skipped.append({"client_id": p["id"], "run_id": idempotency_key})
                 continue
+            try:
+                existing = db.runlog.find_many(where={"idempotencyKey": idempotency_key}, take=1)
+                if existing and str(existing[0].status) != "failed":
+                    skipped.append({"client_id": p["id"], "run_id": existing[0].id})
+                    continue
+                run_log = db.runlog.create(
+                    data={
+                        "clientProfileId": p["id"],
+                        "userId": None,
+                        "trigger": "cron",
+                        "status": "running",
+                        "idempotencyKey": idempotency_key,
+                    }
+                )
+            finally:
+                ratelimit.release_lock(claim_key, owner=claim_owner)
 
-        run_log = (
-            db.runlog.create(
-                data={
-                    "clientProfileId": p["id"],
-                    "userId": None,
-                    "trigger": "cron",
-                    "status": "running",
-                    "idempotencyKey": idempotency_key,
-                }
-            )
-            if db is not None
-            else None
-        )
         run_log_id = run_log.id if run_log is not None else idempotency_key
+        started = time.monotonic()
 
         try:
             briefing = await step.run(f"run_agent_{p['id']}", lambda p=p, rid=run_log_id: run_agent(p, rid))
+            duration_ms = int((time.monotonic() - started) * 1000)
+            saved = db.briefing.find_first(where={"runId": run_log_id}) if db is not None else None
+            if saved is not None and str(saved.status) == "failed":
+                failures.append({"client_id": p["id"], "error": "writer_failed"})
+                db.runlog.update(
+                    where={"id": run_log_id},
+                    data={
+                        "status": "failed",
+                        "finishedAt": datetime.datetime.now(datetime.timezone.utc),
+                        "durationMs": duration_ms,
+                        "errorCode": "writer_failed",
+                        "briefingId": saved.id,
+                    },
+                )
+                continue
             results.append(len(briefing))
             if db is not None:
-                saved = db.briefing.find_first(where={"runId": run_log_id})
                 db.runlog.update(
                     where={"id": run_log_id},
                     data={
                         "status": "success",
                         "finishedAt": datetime.datetime.now(datetime.timezone.utc),
+                        "durationMs": duration_ms,
                         "briefingId": saved.id if saved is not None else None,
                     },
                 )
         except Exception as e:
-            print(f"Client {p['id']} failed: {e}")
+            duration_ms = int((time.monotonic() - started) * 1000)
+            logger.exception("Client %s failed: %s", p["id"], e)
             failures.append({"client_id": p["id"], "error": str(e)})
             if db is not None:
                 db.runlog.update(
@@ -111,6 +153,7 @@ async def run_all_clients(profiles: list, step: inngest.Step, db=None) -> dict:
                     data={
                         "status": "failed",
                         "finishedAt": datetime.datetime.now(datetime.timezone.utc),
+                        "durationMs": duration_ms,
                         "errorCode": type(e).__name__,
                     },
                 )
@@ -133,8 +176,11 @@ async def run_all_clients(profiles: list, step: inngest.Step, db=None) -> dict:
     retries=2,
 )
 async def generate_morning_briefing(ctx: inngest.Context, step: inngest.Step) -> dict:
+    s = settings_module.load_or_exit()
+    settings_module.apply_runtime_env(s)
     db = settings_module.make_prisma()
     db.connect()
+    ratelimit.configure(db_getter=lambda: db)
     try:
 
         def fetch_profiles():

@@ -44,8 +44,8 @@ def render_briefing_pdf(briefing: dict, client_name: str) -> bytes:
     small = ParagraphStyle("small", parent=styles["BodyText"], fontSize=8, textColor=colors.grey)
 
     story = [
-        Paragraph(f"Morning Briefing — {client_name}", styles["Title"]),
-        Paragraph(f"Generated: {briefing.get('createdAt', 'N/A')}", small),
+        Paragraph(f"Morning Briefing — {_escape(client_name)}", styles["Title"]),
+        Paragraph(f"Generated: {_escape(str(briefing.get('createdAt', 'N/A')))}", small),
         Spacer(1, 12),
     ]
 
@@ -78,9 +78,9 @@ def render_briefing_pdf(briefing: dict, client_name: str) -> bytes:
             story.append(Spacer(1, 6))
             continue
         if line.startswith("## "):
-            story.append(Paragraph(line[3:], styles["Heading2"]))
+            story.append(Paragraph(_escape(line[3:]), styles["Heading2"]))
         elif line.startswith("# "):
-            story.append(Paragraph(line[2:], styles["Heading1"]))
+            story.append(Paragraph(_escape(line[2:]), styles["Heading1"]))
         else:
             story.append(Paragraph(_escape(line), body))
 

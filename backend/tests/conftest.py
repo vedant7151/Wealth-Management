@@ -102,7 +102,12 @@ class FakeBriefingTable:
         where = where or {}
         rows = self._rows
         if "clientProfileId" in where:
-            rows = [r for r in rows if r.clientProfileId == where["clientProfileId"]]
+            cond = where["clientProfileId"]
+            if isinstance(cond, dict) and "in" in cond:
+                allowed = set(cond["in"])
+                rows = [r for r in rows if r.clientProfileId in allowed]
+            else:
+                rows = [r for r in rows if r.clientProfileId == cond]
         if "status" in where:
             rows = [r for r in rows if str(r.status) == where["status"]]
         rows = rows[skip or 0 :]
@@ -189,7 +194,12 @@ class FakeHoldingTable:
         where = where or {}
         rows = list(self._store.values())
         if "clientProfileId" in where:
-            rows = [r for r in rows if r.clientProfileId == where["clientProfileId"]]
+            cond = where["clientProfileId"]
+            if isinstance(cond, dict) and "in" in cond:
+                allowed = set(cond["in"])
+                rows = [r for r in rows if r.clientProfileId in allowed]
+            else:
+                rows = [r for r in rows if r.clientProfileId == cond]
         return rows
 
     def delete_many(self, where=None):
@@ -228,6 +238,14 @@ class FakeDeliveryLogTable:
         self._rows.append(row)
         return row
 
+    def update(self, where, data):
+        for r in self._rows:
+            if r.id == where["id"]:
+                for k, v in data.items():
+                    setattr(r, k, v)
+                return r
+        return None
+
 
 class FakeRunLogRecord:
     def __init__(self, id, clientProfileId, userId, trigger, status, idempotencyKey=None):
@@ -257,11 +275,24 @@ class FakeRunLogTable:
     def find_unique(self, where):
         return self._store.get(where["id"])
 
-    def find_many(self, where=None, order=None, take=None):
+    def find_many(self, where=None, order=None, take=None, skip=None):
         where = where or {}
-        rows = [r for r in self._store.values() if all(getattr(r, k, None) == v for k, v in where.items())]
+        rows = []
+        for r in self._store.values():
+            match = True
+            for k, v in where.items():
+                if isinstance(v, dict) and "in" in v:
+                    if getattr(r, k, None) not in v["in"]:
+                        match = False
+                        break
+                elif getattr(r, k, None) != v:
+                    match = False
+                    break
+            if match:
+                rows.append(r)
         rows.sort(key=lambda r: r.startedAt, reverse=True)
-        return rows[:take] if take else rows
+        rows = rows[skip or 0 :]
+        return rows[:take] if take is not None else rows
 
     def create(self, data):
         self._counter += 1
@@ -309,6 +340,25 @@ class _FakeBatch:
         return False
 
 
+class FakeUserPreferenceTable:
+    def __init__(self):
+        self._store = {}
+
+    def find_unique(self, where):
+        return self._store.get(where["userId"])
+
+    def upsert(self, where, data):
+        uid = where["userId"]
+        existing = self._store.get(uid)
+        if existing is None:
+            row = type("FakeUserPreference", (), dict(data["create"]))()
+            self._store[uid] = row
+            return row
+        for k, v in data["update"].items():
+            setattr(existing, k, v)
+        return existing
+
+
 class FakeDB:
     """Minimal Prisma stand-in for api.py's module-level `db`: supports
     exactly the calls the auth/IDOR/rate-limit/Phase-7 tests need, with no
@@ -325,6 +375,7 @@ class FakeDB:
         self.holding = FakeHoldingTable(holdings)
         self.deliverylog = FakeDeliveryLogTable()
         self.auditlog = FakeAuditLogTable()
+        self.userpreference = FakeUserPreferenceTable()
 
     def connect(self):
         pass
@@ -353,6 +404,7 @@ class FakeDB:
                 self.briefingrevision = MagicMock()
                 self.deliverylog = MagicMock()
                 self.auditlog = MagicMock()
+                self.auditlog.create.side_effect = outer.auditlog.create
                 self.briefing = MagicMock()
                 self.runlog = MagicMock()
                 self.holding = MagicMock()

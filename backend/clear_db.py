@@ -6,7 +6,7 @@ def clear():
     db.connect()
     try:
         db.execute_raw('TRUNCATE TABLE "SearchCache";')
-        print("Successfully cleared all 768-dimensional rows from SearchCache.")
+        print("Successfully cleared all 384-dimensional rows from SearchCache.")
     except Exception as e:
         print(f"Error clearing cache: {e}")
     finally:

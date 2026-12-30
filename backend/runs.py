@@ -41,6 +41,7 @@ logger = logging.getLogger("runs")
 
 HEARTBEAT_INTERVAL_SECONDS = 15
 RUN_TIMEOUT_SECONDS = int(os.environ.get("RUN_TIMEOUT_SECONDS", "600"))
+CHANNEL_TTL_SECONDS = int(os.environ.get("SSE_CHANNEL_TTL_SECONDS", "300"))
 
 # Only these fields are ever put on an event -- ids, counts, node names,
 # reasons, and status. Never the briefing text, retrieved chunk content,
@@ -63,6 +64,7 @@ class _RunChannel:
         self.events: List[dict] = []
         self.subscribers: List["queue.Queue"] = []
         self.done = False
+        self.done_at: Optional[float] = None
 
 
 _channels: dict = {}
@@ -116,6 +118,22 @@ def wait_for_active_runs(timeout_seconds: float) -> int:
         return len(still_running)
 
 
+def _evict_expired_channels(now: Optional[float] = None) -> None:
+    """Removes completed channels older than CHANNEL_TTL_SECONDS that have
+    no remaining active subscribers, preventing unbounded memory growth."""
+    now = now if now is not None else time.time()
+    cutoff = now - CHANNEL_TTL_SECONDS
+    with _channels_lock:
+        to_delete = []
+        for rid, ch in _channels.items():
+            if ch.done and ch.done_at is not None and ch.done_at < cutoff:
+                with ch.lock:
+                    if not ch.subscribers:
+                        to_delete.append(rid)
+        for rid in to_delete:
+            _channels.pop(rid, None)
+
+
 def _get_channel(run_id: str, create: bool = False) -> Optional[_RunChannel]:
     with _channels_lock:
         ch = _channels.get(run_id)
@@ -126,7 +144,9 @@ def _get_channel(run_id: str, create: bool = False) -> Optional[_RunChannel]:
 
 
 def publish(run_id: str, event_type: str, **fields) -> dict:
+    _evict_expired_channels()
     ch = _get_channel(run_id, create=True)
+    assert ch is not None
     with ch.lock:
         seq = len(ch.events) + 1
         event = {
@@ -138,6 +158,7 @@ def publish(run_id: str, event_type: str, **fields) -> dict:
         ch.events.append(event)
         if event_type == "done":
             ch.done = True
+            ch.done_at = time.time()
         subs = list(ch.subscribers)
     for q in subs:
         q.put(event)
@@ -146,6 +167,7 @@ def publish(run_id: str, event_type: str, **fields) -> dict:
 
 def subscribe(run_id: str):
     ch = _get_channel(run_id, create=True)
+    assert ch is not None
     q: "queue.Queue" = queue.Queue()
     with ch.lock:
         ch.subscribers.append(q)
@@ -170,20 +192,49 @@ def _format_sse(event: dict) -> str:
     return f"id: {event['seq']}\ndata: {json.dumps(event)}\n\n"
 
 
-def sse_stream(run_id: str, last_event_id: int = 0):
+def sse_stream(run_id: str, last_event_id: int = 0, db=None):
     """Generator of SSE-formatted strings for one run. Replays any events
     after `last_event_id` (client reconnect via the `Last-Event-ID` header
-    or a `?last_event_id=` query param), then streams live events, sending
-    a heartbeat comment every HEARTBEAT_INTERVAL_SECONDS while idle so
-    intermediary proxies/load balancers don't time out the connection.
-    Stops after the run's terminal "done" event."""
-    for event in events_since(run_id, last_event_id):
-        yield _format_sse(event)
-        if event["type"] == "done":
+    or a `?last_event_id=` query param) and subscribes atomically under the
+    channel lock so no event (including terminal `done`) can be lost in the
+    window between replay and subscribe. If no in-memory channel exists (e.g.
+    after a restart) and `db` is supplied, checks the persisted RunLog so a
+    finished run emits its terminal `done` event instead of heartbeating
+    forever."""
+    if db is not None and _get_channel(run_id) is None:
+        try:
+            row = db.runlog.find_unique(where={"id": run_id})
+        except Exception:  # noqa: BLE001
+            row = None
+        if row is not None and str(row.status) in ("success", "failed"):
+            event = {
+                "seq": max(1, last_event_id + 1),
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "type": "done",
+                "status": str(row.status),
+                "duration_ms": row.durationMs,
+                "briefing_id": row.briefingId,
+                "error_code": row.errorCode,
+            }
+            yield _format_sse(event)
             return
 
-    ch, q = subscribe(run_id)
+    ch = _get_channel(run_id, create=True)
+    assert ch is not None
+    q: "queue.Queue" = queue.Queue()
+    with ch.lock:
+        replayed = [e for e in ch.events if e["seq"] > last_event_id]
+        already_done = ch.done
+        if not already_done:
+            ch.subscribers.append(q)
+
     try:
+        for event in replayed:
+            yield _format_sse(event)
+            if event["type"] == "done":
+                return
+        if already_done:
+            return
         while True:
             try:
                 event = q.get(timeout=HEARTBEAT_INTERVAL_SECONDS)

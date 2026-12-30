@@ -78,7 +78,13 @@ export function ApprovalActions({ briefing, getToken, onUpdated }: ApprovalActio
             <button
               type="button"
               className="approval-btn approval-btn-edit"
-              onClick={() => setEditing((v) => !v)}
+              onClick={() => {
+                if (!editing) {
+                  setDraft(briefing.content);
+                  setError(null);
+                }
+                setEditing((v) => !v);
+              }}
               disabled={busy}
             >
               {editing ? 'Cancel edit' : 'Edit & re-check'}

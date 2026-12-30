@@ -47,6 +47,7 @@ class MatchRule:
     patterns: List[Pattern]
     why: str
     fix: str
+    ignore_if_preceded_by: Optional[Pattern] = None
 
     def check(self, text: str) -> List[Violation]:
         violations: List[Violation] = []
@@ -57,6 +58,10 @@ class MatchRule:
                     return violations
                 if m.span() in seen_spans:
                     continue
+                if self.ignore_if_preceded_by is not None:
+                    prefix = text[max(0, m.start() - 24) : m.start()]
+                    if self.ignore_if_preceded_by.search(prefix):
+                        continue
                 seen_spans.add(m.span())
                 violations.append(
                     Violation(
@@ -117,29 +122,31 @@ class UnbalancedClaimRule:
     )
     hedge: Pattern = field(
         default_factory=lambda: re.compile(
-            r"\b(?:may|might|could|potential(?:ly)?|historically|risk|uncertain|possib(?:le|ly))\b",
+            r"\b(?:might|could|potential(?:ly)?|historically|risk|uncertain|possib(?:le|ly))\b"
+            r"|(?-i:\bmay\b)(?!\s+\d)",
             re.IGNORECASE,
         )
     )
-    why: str = "The draft makes a one-sided directional claim without any hedging or risk language anywhere in the document, which reads as a prediction rather than a balanced, compliant analysis."
+    why: str = "The draft makes a one-sided directional claim without any hedging or risk language in the same sentence, which reads as a prediction rather than a balanced, compliant analysis."
     fix: str = 'Pair the directional statement with explicit hedging (e.g. "may", "could", "historically") and name at least one offsetting risk or uncertainty.'
 
     def check(self, text: str) -> List[Violation]:
-        match = self.directional.search(text)
-        if not match:
-            return []
-        if self.hedge.search(text):
-            return []
-        return [
-            Violation(
-                rule_id=self.id,
-                severity=self.severity,
-                quote=match.group(0),
-                why=self.why,
-                fix=self.fix,
-                span=match.span(),
-            )
-        ]
+        offset = 0
+        for sentence in re.split(r"(?<=[.!?\n;])\s*", text):
+            match = self.directional.search(sentence)
+            if match and not self.hedge.search(sentence):
+                return [
+                    Violation(
+                        rule_id=self.id,
+                        severity=self.severity,
+                        quote=match.group(0),
+                        why=self.why,
+                        fix=self.fix,
+                        span=(offset + match.start(), offset + match.end()),
+                    )
+                ]
+            offset += len(sentence)
+        return []
 
 
 def _p(pattern: str) -> Pattern:
@@ -163,7 +170,8 @@ RULES: List[RuleLike] = [
         severity="high",
         patterns=[
             _p(
-                r"\b(?:you should|we (?:strongly )?recommend|we advise|our recommendation is to)\s+(?:buy|sell|hold|invest)\b"
+                r"\b(?:you should|we (?:strongly )?recommend(?: you)?|we advise(?: you to)?|our recommendation is to)"
+                r"\s+(?:(?:immediately|strongly|consider)\s+)?(?:buy(?:ing)?|sell(?:ing)?|hold(?:ing)?|invest(?:ing)?)\b"
             ),
             _p(r"\b(?:strong\s+)?(?:buy|sell)\s+rating\b"),
             _p(r"\bthis is a\s+(?:buy|sell|hold)\b"),
@@ -175,14 +183,12 @@ RULES: List[RuleLike] = [
         id="GUARANTEE_CLAIM",
         severity="high",
         patterns=[
-            # Negative lookbehinds exclude the common, actually-compliant
-            # risk-disclaimer phrasing ("no guarantee", "not guaranteed",
-            # "cannot guarantee ...") so this rule flags an actual
-            # promissory claim, not a hedge that happens to use the word.
-            _p(r"\b(?<!no )(?<!not )(?<!cannot )guarantee[sd]?\b"),
+            _p(r"\bguarantee[sd]?\b"),
             _p(r"\bguaranteed\s+returns?\b"),
             _p(r"\brisk[- ]free\b"),
         ],
+        # Exclude compliant disclaimer negations across arbitrary whitespace/newlines.
+        ignore_if_preceded_by=_p(r"\b(?:no|not|cannot|can't|won't|never|without|zero)\s+$"),
         why="No investment outcome can be guaranteed; this language is a classic promissory-claim compliance violation.",
         fix='Remove the guarantee language entirely, or reframe as a historical correlation with explicit uncertainty (e.g. "has historically tended to").',
     ),
@@ -240,9 +246,7 @@ RULES: List[RuleLike] = [
             _p(r"not (?:financial|investment) advice"),
             _p(r"not a recommendation"),
             _p(r"informational purposes"),
-            _p(r"\bconsult\b"),
-            _p(r"\bFINRA\b"),
-            _p(r"\bSEC\b"),
+            _p(r"\bconsult\s+(?:a|an|your|their)\s+(?:own\s+)?(?:licensed|qualified|independent|financial)\b"),
             _p(r"\bdisclaimer\b"),
             _p(r"past performance"),
         ],

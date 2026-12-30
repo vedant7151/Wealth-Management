@@ -109,13 +109,20 @@ def run(live: bool, max_live_calls: int):
         judge_cached = cache.get(case_id)
         if judge_cached is None and live and live_calls_made < max_live_calls:
             verdict = compliance_judge.call_judge(text)
-            judge_cached = {
-                "compliant": verdict.compliant, "violations": verdict.violations,
-                "confidence": verdict.confidence, "model": verdict.model, "error": verdict.error,
-            }
-            cache[case_id] = judge_cached
-            cache_dirty = True
             live_calls_made += 1
+            if not verdict.error:
+                judge_cached = {
+                    "compliant": verdict.compliant,
+                    "violations": verdict.violations,
+                    "confidence": verdict.confidence,
+                    "model": verdict.model,
+                    "error": verdict.error,
+                }
+                cache[case_id] = judge_cached
+                save_cache(cache)
+                cache_dirty = False
+            else:
+                print(f"  [warn] {case_id}: judge error={verdict.error} (not cached; will retry next run)")
 
         if judge_cached is not None:
             judge_available_count += 1

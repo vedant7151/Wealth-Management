@@ -40,12 +40,16 @@ def main():
 
     compliance = eval_common.read_metrics("compliance")
     if compliance:
-        t = thresholds.get("rules_only", {})
-        rules = compliance["rules_only"]
-        print("rules_only:")
-        all_ok &= check("recall", rules["recall"], min_ok=t.get("recall_min"))
-        all_ok &= check("precision", rules["precision"], min_ok=t.get("precision_min"))
-        all_ok &= check("fpr", rules["fpr"], max_ok=t.get("fpr_max"))
+        for key in ("rules_only", "judge_only", "combined"):
+            section = compliance.get(key)
+            t = thresholds.get(key, {})
+            print(f"{key}:")
+            if not section:
+                print(f"  [SKIP] {key}: no measured value available (likely needs --live)")
+                continue
+            all_ok &= check("recall", section["recall"], min_ok=t.get("recall_min"))
+            all_ok &= check("precision", section["precision"], min_ok=t.get("precision_min"))
+            all_ok &= check("fpr", section["fpr"], max_ok=t.get("fpr_max"))
     else:
         print("rules_only: [SKIP] run_compliance_eval.py has not been run yet this session")
 

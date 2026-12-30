@@ -543,3 +543,45 @@ def test_retriever_drops_stale_sources_and_cites_up_to_eight(monkeypatch):
     assert len(urls) == agent.MAX_CITATIONS == 8
     assert not any("stale" in u for u in urls)
     assert any(u.startswith("https://a") for u in urls) and any(u.startswith("https://b") for u in urls)  # both themes
+
+
+def test_rrf_fuse_boosts_docs_ranked_high_in_both_dense_and_lexical():
+    dense = [
+        {"id": "d1", "content": "dense only", "distance": 0.1},
+        {"id": "both", "content": "in both", "distance": 0.2},
+    ]
+    lexical = [
+        {"id": "l1", "content": "lexical only"},
+        {"id": "both", "content": "in both"},
+    ]
+    fused = agent.rrf_fuse(dense, lexical, k=60)
+    assert fused[0]["id"] == "both"
+    assert fused[0]["dense_rank"] == 2
+    assert fused[0]["fts_rank"] == 2
+    assert fused[0]["rrf_score"] > fused[1]["rrf_score"]
+
+
+def test_retriever_keeps_lexical_match_even_above_max_distance(monkeypatch):
+    monkeypatch.setattr(llm_client, "embed_text", lambda text, purpose="embedding", run_id=None: [0.0, 0.0])
+    monkeypatch.setattr(injection_guard, "screen_chunks", lambda chunks, run_id=None: (chunks, []))
+
+    class FakeDB:
+        def query_raw(self, sql, *args):
+            if '"DocumentChunk"' in sql:
+                return [
+                    {
+                        "id": "exact-ticker",
+                        "url": "https://ticker.example/nvda",
+                        "title": "NVDA Update",
+                        "publishedDate": None,
+                        "content": "NVDA reported revenue growth",
+                        "distance": 1.8,
+                        "fts_rank": 1,
+                        "rrf_score": 0.016,
+                    }
+                ]
+            return []
+
+    monkeypatch.setattr(agent, "get_db", lambda: FakeDB())
+    result = agent.retriever_node(_base_state(portfolio_themes=["NVDA"]))
+    assert [c["url"] for c in result["final_citations"]] == ["https://ticker.example/nvda"]

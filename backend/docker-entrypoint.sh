@@ -21,13 +21,21 @@ if [ -n "${DATABASE_URL:-}" ]; then
 import os
 import sys
 import time
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 try:
     import psycopg2
 except ImportError:
     sys.exit(0)
 
-url = os.environ.get("DATABASE_URL", "")
+_PRISMA_ONLY_PARAMS = {"schema", "pgbouncer", "connection_limit", "pool_timeout", "socket_timeout", "statement_cache_size"}
+
+def _psycopg2_url(raw_url: str) -> str:
+    parsed = urlparse(raw_url)
+    params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() not in _PRISMA_ONLY_PARAMS]
+    return urlunparse(parsed._replace(query=urlencode(params)))
+
+url = _psycopg2_url(os.environ.get("DATABASE_URL", ""))
 for attempt in range(1, 16):
     try:
         conn = psycopg2.connect(url, connect_timeout=5)

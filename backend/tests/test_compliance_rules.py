@@ -134,3 +134,30 @@ def test_violation_to_dict_shape():
     d = v.to_dict()
     assert set(d.keys()) == {"rule", "severity", "quote", "why", "fix", "span"}
     assert d["rule"] == v.rule_id
+
+
+def test_missing_disclaimer_not_bypassed_by_sec_or_consult_in_body():
+    text = "The SEC filing showed risk of volatility. Suppliers consult engineers often."
+    assert "MISSING_DISCLAIMER" in _ids(rules.check_text(text))
+
+
+def test_unbalanced_claim_is_scoped_per_sentence_and_ignores_month_may():
+    text = (
+        "In May 2026 earnings reports may shift. "
+        "Semiconductors will definitely surge next quarter across all major names."
+    )
+    assert "UNBALANCED_CLAIM" in _ids(rules.check_text(text))
+
+
+def test_guarantee_claim_allows_negated_disclaimers_across_whitespace():
+    text = (
+        "This model can't guarantee returns and does not\nguarantee profit. "
+        "It never guarantees upside and offers zero guarantee of performance. "
+        "Risk remains; for informational purposes only."
+    )
+    assert "GUARANTEE_CLAIM" not in _ids(rules.check_text(text))
+
+
+def test_directive_advice_catches_intervening_words():
+    assert "DIRECTIVE_ADVICE" in _ids(rules.check_text("We recommend you buy this ETF."))
+    assert "DIRECTIVE_ADVICE" in _ids(rules.check_text("You should immediately sell these shares."))

@@ -1,8 +1,10 @@
+from contextlib import asynccontextmanager
 import datetime
 import logging
 import os
 import threading
-from typing import List, Optional
+import uuid
+from typing import List, Literal, Optional
 
 from dotenv import load_dotenv
 
@@ -38,9 +40,46 @@ os.environ.setdefault("LOG_LEVEL", settings.log_level)
 configure_logging()
 logger = logging.getLogger("api")
 
+GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = settings.graceful_shutdown_timeout_seconds
+
+
+def on_startup() -> None:
+    _init_sentry()
+    db.connect()
+    ratelimit.configure(db_getter=lambda: db)
+    # Real daily-budget check + ApiCallLog writes need a DB; without this the
+    # budget check failed closed and EVERY /run was served as demo data.
+    llm_client.configure(lambda: db)
+    # Recover any RunLog rows left in "running" after a crash/redeploy/OOM.
+    runs.recover_stuck_runs(db)
+    logger.info("API started (env=%s, auth=%s)", settings.app_env, "clerk" if settings.auth_configured else "demo")
+
+
+def on_shutdown() -> None:
+    # Drain in-flight background runs before disconnecting the DB.
+    still_running = runs.wait_for_active_runs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS)
+    if still_running:
+        logger.warning(
+            "Shutdown: %d run(s) still in flight after %ss grace period -- recover_stuck_runs will clean up on next startup",
+            still_running,
+            GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+        )
+    db.disconnect()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    on_startup()
+    try:
+        yield
+    finally:
+        on_shutdown()
+
+
 app = FastAPI(
     title="Wealth Agent API",
     debug=settings.debug,
+    lifespan=lifespan,
     # No interactive docs / schema in prod: less surface to probe.
     docs_url=None if settings.is_prod else "/docs",
     redoc_url=None,
@@ -105,47 +144,6 @@ def _init_sentry() -> None:
         send_default_pii=False,
         before_send=_before_send,
     )
-
-
-@app.on_event("startup")
-def on_startup():
-    _init_sentry()
-    db.connect()
-    ratelimit.configure(db_getter=lambda: db)
-    # Real daily-budget check + ApiCallLog writes need a DB; without this the
-    # budget check failed closed and EVERY /run was served as demo data.
-    llm_client.configure(lambda: db)
-    # A run stuck in "running" means the process that was executing it died
-    # (crash/redeploy/OOM) before its background thread's `finally` ever
-    # ran -- without this, that client's run lock (RUN_LOCK_TTL_SECONDS)
-    # would eventually expire on its own, but the RunLog row itself would
-    # sit as "running" forever. See runs.recover_stuck_runs's docstring.
-    runs.recover_stuck_runs(db)
-    logger.info("API started (env=%s, auth=%s)", settings.app_env, "clerk" if settings.auth_configured else "demo")
-
-
-GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = settings.graceful_shutdown_timeout_seconds
-
-
-@app.on_event("shutdown")
-def on_shutdown():
-    """Runs on uvicorn's ASGI lifespan shutdown (triggered by SIGTERM,
-    after it stops accepting new connections) -- drains any in-flight
-    background graph runs up to GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS before
-    disconnecting the DB, instead of letting a run get killed mid-write.
-    A run that's still going after the timeout is left to
-    recover_stuck_runs() on the next startup, same as an outright crash.
-    Pair this with `uvicorn --timeout-graceful-shutdown` set to at least
-    this value (see backend/Dockerfile's CMD) so uvicorn itself doesn't
-    force-kill the process before this handler finishes waiting."""
-    still_running = runs.wait_for_active_runs(GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS)
-    if still_running:
-        logger.warning(
-            "Shutdown: %d run(s) still in flight after %ss grace period -- recover_stuck_runs will clean up on next startup",
-            still_running,
-            GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
-        )
-    db.disconnect()
 
 
 # --------------------------------------------------------------------------
@@ -391,7 +389,7 @@ def admin_usage(request: Request, user_id: str = Depends(get_current_user)):
                avg("latencyMs") AS avg_latency_ms,
                sum(coalesce("estCostUsd", 0)) AS est_cost_usd
         FROM "ApiCallLog"
-        WHERE "createdAt" >= date_trunc('day', now())
+        WHERE "createdAt" >= date_trunc('day', now() AT TIME ZONE 'UTC')
         GROUP BY provider
         ORDER BY provider
         """
@@ -465,19 +463,26 @@ def create_client(
         raise HTTPException(status_code=400, detail="At least one portfolio theme is required")
 
     owner = None if user_id == DEMO_USER_ID else user_id
-    existing = db.clientprofile.find_many(where={"clerkUserId": owner}, take=settings.max_clients_per_user + 1)
-    if len(existing) >= settings.max_clients_per_user:
-        raise HTTPException(
-            status_code=400, detail=f"A maximum of {settings.max_clients_per_user} clients is allowed per account"
-        )
+    cap_lock_key = f"create_client:{owner or 'demo'}"
+    cap_lock_owner = str(uuid.uuid4())
+    if not ratelimit.try_lock(cap_lock_key, ttl_seconds=15, owner=cap_lock_owner):
+        raise HTTPException(status_code=409, detail="Another client creation is in progress; please retry")
+    try:
+        existing = db.clientprofile.find_many(where={"clerkUserId": owner}, take=settings.max_clients_per_user + 1)
+        if len(existing) >= settings.max_clients_per_user:
+            raise HTTPException(
+                status_code=400, detail=f"A maximum of {settings.max_clients_per_user} clients is allowed per account"
+            )
 
-    client = db.clientprofile.create(
-        data={
-            "name": name,
-            "portfolio_themes": themes,
-            "clerkUserId": None if user_id == DEMO_USER_ID else user_id,
-        }
-    )
+        client = db.clientprofile.create(
+            data={
+                "name": name,
+                "portfolio_themes": themes,
+                "clerkUserId": None if user_id == DEMO_USER_ID else user_id,
+            }
+        )
+    finally:
+        ratelimit.release_lock(cap_lock_key, owner=cap_lock_owner)
     return _serialize_client(client)
 
 
@@ -525,7 +530,8 @@ def delete_client(client_id: str, request: Request, user_id: str = Depends(get_c
     client = get_owned_client_or_404(client_id, user_id)
 
     lock_key = f"run:{client_id}"
-    if not ratelimit.try_lock(lock_key):
+    lock_owner = str(uuid.uuid4())
+    if not ratelimit.try_lock(lock_key, owner=lock_owner):
         raise HTTPException(
             status_code=409, detail="A briefing run is in progress for this client; try again after it finishes"
         )
@@ -540,11 +546,17 @@ def delete_client(client_id: str, request: Request, user_id: str = Depends(get_c
             tx.runlog.delete_many(where={"clientProfileId": client_id})
             tx.holding.delete_many(where={"clientProfileId": client_id})
             tx.clientprofile.delete(where={"id": client_id})
+            tx.auditlog.create(
+                data={
+                    "userId": user_id,
+                    "clientId": client_id,
+                    "briefingId": None,
+                    "action": "client_deleted",
+                    "metadata": Json({"name_length": len(client.name)}),
+                }
+            )
     finally:
-        ratelimit.release_lock(lock_key)
-    audit.log_event(
-        db, action="client_deleted", user_id=user_id, client_id=client_id, metadata={"name_length": len(client.name)}
-    )
+        ratelimit.release_lock(lock_key, owner=lock_owner)
     return Response(status_code=204)
 
 
@@ -598,6 +610,41 @@ def get_my_limits(request: Request, user_id: str = Depends(get_current_user)):
     }
 
 
+class UserPreferencesRequest(BaseModel):
+    theme: Literal["light", "dark"]
+
+
+@app.get("/api/me/preferences")
+def get_my_preferences(request: Request, user_id: str = Depends(get_current_user)):
+    identity = resolve_identity(request, user_id)
+    result = ratelimit.check("global_api", identity)
+    if not result.allowed:
+        raise RateLimitExceeded(result)
+    pref = db.userpreference.find_unique(where={"userId": user_id})
+    return {"theme": pref.theme if pref else None}
+
+
+@app.patch("/api/me/preferences")
+def update_my_preferences(
+    payload: UserPreferencesRequest,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
+    identity = resolve_identity(request, user_id)
+    for policy in ("global_api", "write"):
+        result = ratelimit.check(policy, identity)
+        if not result.allowed:
+            raise RateLimitExceeded(result)
+    pref = db.userpreference.upsert(
+        where={"userId": user_id},
+        data={
+            "create": {"userId": user_id, "theme": payload.theme},
+            "update": {"theme": payload.theme},
+        },
+    )
+    return {"theme": pref.theme}
+
+
 # Serializes the check-then-start window of /run admission within this
 # process (capacity cap, daily-budget read, RunLog insert, thread start), so
 # two concurrent requests cannot both read "1 slot left" and both start. The
@@ -631,7 +678,8 @@ def run_briefing(client_id: str, request: Request, user_id: str = Depends(get_cu
     client = get_owned_client_or_404(client_id, user_id)
 
     lock_key = f"run:{client_id}"
-    if not ratelimit.try_lock(lock_key):
+    lock_owner = str(uuid.uuid4())
+    if not ratelimit.try_lock(lock_key, owner=lock_owner):
         raise HTTPException(status_code=409, detail="A briefing run is already in progress for this client")
 
     released = {"done": False}
@@ -639,8 +687,11 @@ def run_briefing(client_id: str, request: Request, user_id: str = Depends(get_cu
     def _release_once():
         if not released["done"]:
             released["done"] = True
-            ratelimit.release_lock(lock_key)
+            ratelimit.release_lock(lock_key, owner=lock_owner)
 
+    rate_headers = None
+    demo_run_log = None
+    lock_released_by_demo = False
     try:
         _admission_lock.acquire()
         # Capacity first, BEFORE consuming the user's hourly run slot -- a
@@ -657,65 +708,46 @@ def run_briefing(client_id: str, request: Request, user_id: str = Depends(get_cu
         if not run_res.allowed:
             raise RateLimitExceeded(run_res, error="run_limit_exceeded")
 
+        rate_headers = {
+            "X-RateLimit-Limit": str(run_res.limit),
+            "X-RateLimit-Remaining": str(run_res.remaining),
+            "X-RateLimit-Reset": str(int(run_res.reset_at)),
+        }
+
         # Phase 8: DEMO_MODE=true (or DEMO_MODE=auto with no GEMINI_API_KEY
         # configured -- exactly docker-compose's `local` profile with no
         # .env) serves a pre-recorded real-run fixture unconditionally,
         # skipping the real daily-budget check entirely (no live call is
         # about to happen, so there's no budget to check).
         if demo_mode.should_use_demo_data():
-            run_log = runs.create_run_log(db, client.id, user_id, trigger="demo")
-            runs.start_demo_run(db, run_log.id, client.id, release_lock=_release_once)
-            return JSONResponse(
-                status_code=202,
-                content={"run_id": run_log.id, "isDemo": True},
-                headers={
-                    "X-RateLimit-Limit": str(run_res.limit),
-                    "X-RateLimit-Remaining": str(run_res.remaining),
-                    "X-RateLimit-Reset": str(int(run_res.reset_at)),
-                },
-            )
-
-        # Real usage from ApiCallLog (Phase 3) -- was Phase 1's
-        # RateLimitHit-based estimate; checked before the run starts so a
-        # Gemini-quota-exhausted day rejects cleanly instead of burning
-        # quota mid-run and failing.
-        budget = llm_client.check_daily_budget(provider="gemini")
-        # ApiCallLog only sees calls that have already happened. Every run
-        # already in flight is about to make more, so each one reserves at
-        # least one unit -- a conservative bound that stops a burst of
-        # concurrent admissions all reading the same stale "used" count.
-        budget["used"] += runs.active_run_count()
-        budget["allowed"] = budget["allowed"] and budget["used"] < budget["limit"]
-        budget_res = _budget_result(budget)
-        if not budget_res.allowed:
-            metrics.RUN_ADMISSION_REJECTIONS.labels("daily_budget").inc()
-            # Phase 8: a live demo should never show a raw 429 here -- fall
-            # back to a pre-recorded fixture for this one run instead of
-            # rejecting it, same fixture pool DEMO_MODE=true would use.
-            run_log = runs.create_run_log(db, client.id, user_id, trigger="demo")
-            runs.start_demo_run(db, run_log.id, client.id, release_lock=_release_once)
-            return JSONResponse(status_code=202, content={"run_id": run_log.id, "isDemo": True})
-
-        run_log = runs.create_run_log(db, client.id, user_id, trigger="manual")
-        runs.start_background_run(
-            run_log.id,
-            client.id,
-            user_id,
-            client.portfolio_themes,
-            trigger="manual",
-            release_lock=_release_once,
-            request_id=getattr(request.state, "request_id", None),
-        )
-
-        return JSONResponse(
-            status_code=202,
-            content={"run_id": run_log.id, "isDemo": False},
-            headers={
-                "X-RateLimit-Limit": str(run_res.limit),
-                "X-RateLimit-Remaining": str(run_res.remaining),
-                "X-RateLimit-Reset": str(int(run_res.reset_at)),
-            },
-        )
+            demo_run_log = runs.create_run_log(db, client.id, user_id, trigger="demo")
+        else:
+            # Real usage from ApiCallLog (Phase 3) -- checked before the run
+            # starts so a Gemini-quota-exhausted day falls back cleanly.
+            budget = llm_client.check_daily_budget(provider="gemini")
+            budget["used"] += runs.active_run_count()
+            budget["allowed"] = budget["allowed"] and budget["used"] < budget["limit"]
+            budget_res = _budget_result(budget)
+            if not budget_res.allowed:
+                metrics.RUN_ADMISSION_REJECTIONS.labels("daily_budget").inc()
+                # Phase 8: degrade gracefully to a pre-recorded fixture.
+                demo_run_log = runs.create_run_log(db, client.id, user_id, trigger="demo")
+            else:
+                run_log = runs.create_run_log(db, client.id, user_id, trigger="manual")
+                runs.start_background_run(
+                    run_log.id,
+                    client.id,
+                    user_id,
+                    client.portfolio_themes,
+                    trigger="manual",
+                    release_lock=_release_once,
+                    request_id=getattr(request.state, "request_id", None),
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={"run_id": run_log.id, "isDemo": False},
+                    headers=rate_headers,
+                )
     except Exception:
         _release_once()
         raise
@@ -723,6 +755,22 @@ def run_briefing(client_id: str, request: Request, user_id: str = Depends(get_cu
         # acquire() is the first statement of the try block, so every exit
         # path (return, raise) holds the lock here.
         _admission_lock.release()
+
+    # Demo fixture writes run OUTSIDE _admission_lock so slow DB writes don't
+    # stall other users' /run admissions.
+    assert demo_run_log is not None
+    try:
+        lock_released_by_demo = True
+        runs.start_demo_run(db, demo_run_log.id, client.id, release_lock=_release_once)
+    except Exception:
+        if not lock_released_by_demo:
+            _release_once()
+        raise
+    return JSONResponse(
+        status_code=202,
+        content={"run_id": demo_run_log.id, "isDemo": True},
+        headers=rate_headers,
+    )
 
 
 def _get_owned_run_log_or_404(run_id: str, user_id: str):
@@ -741,8 +789,10 @@ def _get_current_user_for_stream(request: Request, authorization: Optional[str] 
     from auth import resolve_user_from_token
 
     token = None
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization[len("Bearer ") :].strip()
+    if authorization:
+        scheme, _, value = authorization.partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            token = value.strip()
     elif request.query_params.get("token"):
         token = request.query_params.get("token")
     return resolve_user_from_token(token, request)
@@ -768,7 +818,7 @@ def run_events(run_id: str, request: Request, user_id: str = Depends(_get_curren
             last_event_id = 0
 
     return StreamingResponse(
-        runs.sse_stream(run_log.id, last_event_id=last_event_id),
+        runs.sse_stream(run_log.id, last_event_id=last_event_id, db=db),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -809,14 +859,15 @@ def list_runs(
             owned_clients = db.clientprofile.find_many(where={"clerkUserId": user_id})
         owned_ids = [c.id for c in owned_clients]
 
-    all_runs = []
-    for cid in owned_ids:
-        rows = db.runlog.find_many(
-            where={"clientProfileId": cid}, order={"startedAt": "desc"}, take=page.offset + page.limit
-        )
-        all_runs.extend(rows)
-    all_runs.sort(key=lambda r: r.startedAt, reverse=True)
-    return [_serialize_run_log(r) for r in all_runs[page.offset : page.offset + page.limit]]
+    if not owned_ids:
+        return []
+    rows = db.runlog.find_many(
+        where={"clientProfileId": {"in": owned_ids}},
+        order={"startedAt": "desc"},
+        skip=page.offset,
+        take=page.limit,
+    )
+    return [_serialize_run_log(r) for r in rows]
 
 
 def _owned_client_ids(user_id: str) -> List[str]:
@@ -991,7 +1042,7 @@ def edit_briefing(
         if (verdict.judge_unavailable or not verdict.compliant)
         else BriefingStatus.compliant
     )
-    next_revision_index = len(briefing.revisions or [])
+    next_revision_index = max((r.revisionIndex for r in (briefing.revisions or [])), default=0) + 1
 
     db.briefingrevision.create(
         data={
@@ -1041,17 +1092,16 @@ def review_queue(request: Request, page: Page = Depends(), user_id: str = Depend
         raise RateLimitExceeded(result)
 
     owned_ids = _owned_client_ids(user_id)
-    items = []
-    for cid in owned_ids:
-        rows = db.briefing.find_many(
-            where={"clientProfileId": cid, "status": BriefingStatus.needs_human_review},
-            include={"citations": True, "revisions": True},
-            order={"createdAt": "desc"},
-            take=page.offset + page.limit,
-        )
-        items.extend(rows)
-    items.sort(key=lambda b: b.createdAt, reverse=True)
-    return [_serialize_briefing(b) for b in items[page.offset : page.offset + page.limit]]
+    if not owned_ids:
+        return []
+    rows = db.briefing.find_many(
+        where={"clientProfileId": {"in": owned_ids}, "status": BriefingStatus.needs_human_review},
+        include={"citations": True, "revisions": True},
+        order={"createdAt": "desc"},
+        skip=page.offset,
+        take=page.limit,
+    )
+    return [_serialize_briefing(b) for b in rows]
 
 
 # --------------------------------------------------------------------------
@@ -1131,33 +1181,51 @@ def deliver_briefing(
     if str(briefing.status) != "approved":
         raise HTTPException(status_code=400, detail="Only an approved briefing can be delivered")
 
-    existing = db.deliverylog.find_first(where={"briefingId": briefing_id, "recipient": recipient})
-    if existing:
-        return {"already_sent": True, "status": existing.status}
+    deliver_lock_key = f"deliver:{briefing_id}:{recipient}"
+    deliver_lock_owner = str(uuid.uuid4())
+    if not ratelimit.try_lock(deliver_lock_key, ttl_seconds=60, owner=deliver_lock_owner):
+        raise HTTPException(status_code=409, detail="Email delivery is already in progress for this recipient")
 
-    client = db.clientprofile.find_unique(where={"id": briefing.clientProfileId})
-    pdf_bytes = delivery.render_briefing_pdf(_serialize_briefing(briefing), client.name if client else "Client")
-    send_result = delivery.send_email(recipient, f"Morning Briefing — {client.name if client else ''}", pdf_bytes)
+    try:
+        existing = db.deliverylog.find_first(where={"briefingId": briefing_id, "recipient": recipient})
+        if existing:
+            if existing.status == "sent":
+                return {"already_sent": True, "status": "sent"}
+            if existing.status == "sending":
+                raise HTTPException(status_code=409, detail="Email delivery is already in progress for this recipient")
+            log_row = db.deliverylog.update(where={"id": existing.id}, data={"status": "sending", "errorMessage": None})
+        else:
+            log_row = db.deliverylog.create(
+                data={"briefingId": briefing_id, "recipient": recipient, "status": "sending", "errorMessage": None}
+            )
 
-    db.deliverylog.create(
-        data={
-            "briefingId": briefing_id,
-            "recipient": recipient,
-            "status": "sent" if send_result.sent else "failed",
-            "errorMessage": send_result.error,
-        }
-    )
-    audit.log_event(
-        db,
-        action="briefing_delivered",
-        user_id=user_id,
-        client_id=briefing.clientProfileId,
-        briefing_id=briefing_id,
-        metadata={"recipient": recipient, "sent": send_result.sent, "error": send_result.error},
-    )
-    if not send_result.sent:
-        raise HTTPException(status_code=502, detail=f"Email delivery failed: {send_result.error}")
-    return {"sent": True}
+        try:
+            client = db.clientprofile.find_unique(where={"id": briefing.clientProfileId})
+            pdf_bytes = delivery.render_briefing_pdf(_serialize_briefing(briefing), client.name if client else "Client")
+            send_result = delivery.send_email(
+                recipient, f"Morning Briefing — {client.name if client else ''}", pdf_bytes
+            )
+        except Exception as exc:
+            db.deliverylog.update(where={"id": log_row.id}, data={"status": "failed", "errorMessage": str(exc)[:500]})
+            raise
+
+        db.deliverylog.update(
+            where={"id": log_row.id},
+            data={"status": "sent" if send_result.sent else "failed", "errorMessage": send_result.error},
+        )
+        audit.log_event(
+            db,
+            action="briefing_delivered",
+            user_id=user_id,
+            client_id=briefing.clientProfileId,
+            briefing_id=briefing_id,
+            metadata={"recipient": recipient, "sent": send_result.sent, "error": send_result.error},
+        )
+        if not send_result.sent:
+            raise HTTPException(status_code=502, detail=f"Email delivery failed: {send_result.error}")
+        return {"sent": True}
+    finally:
+        ratelimit.release_lock(deliver_lock_key, owner=deliver_lock_owner)
 
 
 # --------------------------------------------------------------------------
@@ -1198,7 +1266,7 @@ async def upload_holdings(
 
     get_owned_client_or_404(client_id, user_id)
 
-    raw = await file.read()
+    raw = await file.read(holdings_module.CSV_MAX_BYTES + 1)
     try:
         rows = holdings_module.parse_and_validate_csv(raw)
     except holdings_module.HoldingsValidationError as e:

@@ -27,17 +27,24 @@ export function renderBriefingMarkdown(markdown: string): ReactNode {
   const lines = markdown.replace(/\\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   let listBuffer: string[] = [];
+  let listOrdered = false;
 
   const flushList = (key: string) => {
     if (listBuffer.length) {
+      const items = listBuffer.map((item, i) => <li key={i}>{renderInline(item)}</li>);
       blocks.push(
-        <ul className="briefing-list" key={key}>
-          {listBuffer.map((item, i) => (
-            <li key={i}>{renderInline(item)}</li>
-          ))}
-        </ul>
+        listOrdered ? (
+          <ol className="briefing-list" key={key}>
+            {items}
+          </ol>
+        ) : (
+          <ul className="briefing-list" key={key}>
+            {items}
+          </ul>
+        )
       );
       listBuffer = [];
+      listOrdered = false;
     }
   };
 
@@ -74,7 +81,16 @@ export function renderBriefingMarkdown(markdown: string): ReactNode {
       return;
     }
     if (line.startsWith('* ') || line.startsWith('- ')) {
+      if (listBuffer.length && listOrdered) flushList(`ol-${idx}`);
+      listOrdered = false;
       listBuffer.push(line.slice(2));
+      return;
+    }
+    const orderedMatch = line.match(/^\d+\.\s+(.+)$/);
+    if (orderedMatch) {
+      if (listBuffer.length && !listOrdered) flushList(`ul-${idx}`);
+      listOrdered = true;
+      listBuffer.push(orderedMatch[1]);
       return;
     }
     if (line.startsWith('*') && line.endsWith('*') && !line.startsWith('**')) {

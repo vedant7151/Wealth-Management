@@ -339,3 +339,19 @@ def test_delete_client_is_owner_only_and_refused_while_a_run_is_in_flight(api_cl
     assert ratelimit.try_lock("run:c1") is True  # simulate an in-flight run holding the lock
     res = api_client(user_id="owner-A").delete("/api/clients/c1")
     assert res.status_code == 409 and "c1" in fake_db.clientprofile._store
+
+
+def test_user_theme_preferences_round_trip_and_isolation(api_client, fake_db):
+    user_a = api_client(user_id="user-a")
+    assert user_a.get("/api/me/preferences").json() == {"theme": None}
+
+    res = user_a.patch("/api/me/preferences", json={"theme": "dark"})
+    assert res.status_code == 200 and res.json() == {"theme": "dark"}
+    assert user_a.get("/api/me/preferences").json() == {"theme": "dark"}
+
+    # Invalid value rejected by Literal validation
+    assert user_a.patch("/api/me/preferences", json={"theme": "neon"}).status_code == 422
+
+    # Another user does not see user-a's saved theme
+    user_b = api_client(user_id="user-b")
+    assert user_b.get("/api/me/preferences").json() == {"theme": None}

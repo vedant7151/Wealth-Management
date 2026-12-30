@@ -292,6 +292,36 @@ def test_embed_dimension_mismatch_raises_loudly_and_is_not_retried(monkeypatch):
     assert calls["n"] == 1  # not retried -- a dimension mismatch is a contract violation, not transient
 
 
+def test_embed_dimension_mismatch_logs_error_and_trips_breaker(monkeypatch, _reset_breakers_and_db):
+    fake_db = _reset_breakers_and_db
+    monkeypatch.setattr(
+        llm_client, "_embed_call", lambda texts: [[0.0] * (llm_client.EMBEDDING_DIM - 1) for _ in texts]
+    )
+
+    with pytest.raises(llm_client.EmbeddingDimensionError):
+        llm_client.embed_text("hello")
+
+    assert any(r["status"] == "error" for r in fake_db.apicalllog.rows)
+    assert llm_client.get_breaker(llm_client.EMBEDDING_PROVIDER_LABEL).state()["consecutive_failures"] == 1
+
+
+def test_embed_logs_estimated_cost(monkeypatch, _reset_breakers_and_db):
+    fake_db = _reset_breakers_and_db
+    monkeypatch.setattr(llm_client, "_embed_call", lambda texts: [[0.0] * llm_client.EMBEDDING_DIM for _ in texts])
+
+    llm_client.embed_text("hello world test input")
+
+    ok_rows = [r for r in fake_db.apicalllog.rows if r["status"] == "ok"]
+    assert ok_rows and ok_rows[0]["estCostUsd"] is not None and ok_rows[0]["estCostUsd"] > 0
+
+
+def test_generate_json_strips_markdown_code_fences(monkeypatch):
+    monkeypatch.setattr(llm_client, "_gemini_call", lambda p, m, j: '```json\n{"ok": true}\n```')
+    result = llm_client.generate_json("prompt", purpose="test")
+    assert result.error is None
+    assert result.parsed == {"ok": True}
+
+
 def test_embed_batch_splits_into_chunks_and_preserves_order(monkeypatch):
     def _echo_dim(texts):
         return [[float(i)] * llm_client.EMBEDDING_DIM for i, _ in enumerate(texts)]

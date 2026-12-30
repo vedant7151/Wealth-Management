@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, fetchClientBriefings, fetchClients } from './api';
+import { ApiError, fetchClientBriefings, fetchClients, runEventsUrl } from './api';
 
 describe('API fetch layer (no mock-data fallback)', () => {
   const originalFetch = globalThis.fetch;
@@ -50,5 +50,15 @@ describe('API fetch layer (no mock-data fallback)', () => {
     await expect(fetchClientBriefings('x')).rejects.toMatchObject({ message: 'Client not found', status: 404 });
     globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
     await expect(fetchClientBriefings('x')).rejects.toMatchObject({ message: 'Cannot reach the API server.' });
+  });
+
+  it('runEventsUrl encodes last_event_id with ? when token is absent and & when token is present', () => {
+    const withoutToken = runEventsUrl('run-1', null, 3);
+    expect(withoutToken).toContain('/api/runs/run-1/events?last_event_id=3');
+    expect(withoutToken).not.toContain('events&');
+
+    const withToken = runEventsUrl('run-1', 'abc', 3);
+    expect(withToken).toContain('token=abc');
+    expect(withToken).toContain('last_event_id=3');
   });
 });

@@ -83,6 +83,7 @@ class JWKSCache:
         self._fetched_at = 0.0
         self._last_refresh_attempt = 0.0
         self._lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
 
     @staticmethod
     def _http_fetch(url: str) -> dict:
@@ -91,6 +92,8 @@ class JWKSCache:
         return resp.json()
 
     def _load(self, url: str) -> None:
+        # HTTP fetch happens OUTSIDE self._lock so cached-key readers never block
+        # on a slow/timing-out JWKS endpoint.
         doc = self._fetch(url)
         keys = {}
         for jwk in doc.get("keys", []):
@@ -100,33 +103,55 @@ class JWKSCache:
             keys[kid] = jwt.algorithms.RSAAlgorithm.from_jwk(jwk)
         if not keys:
             raise ValueError("JWKS contained no usable RSA keys")
-        self._keys = keys
-        self._fetched_at = time.time()
+        with self._lock:
+            self._keys = keys
+            self._fetched_at = time.time()
 
     def get_key(self, kid: str, url: str, cache_seconds: int, refresh_min_interval: int):
+        now = time.time()
         with self._lock:
-            now = time.time()
+            keys = self._keys
+            key = keys.get(kid)
             stale = (now - self._fetched_at) > cache_seconds
-            if not self._keys or stale:
-                self._last_refresh_attempt = now
-                try:
-                    self._load(url)
-                except Exception:
-                    if not self._keys:
-                        raise
-                    logger.warning("JWKS refresh failed; serving cached keys")
-            key = self._keys.get(kid)
-            if key is None and (now - self._last_refresh_attempt) >= refresh_min_interval:
-                # Unknown kid: maybe Clerk rotated keys. One rate-limited refresh.
-                self._last_refresh_attempt = now
-                try:
-                    self._load(url)
-                except Exception:
-                    logger.warning("JWKS refresh-on-kid-miss failed")
+            has_keys = bool(keys)
+
+        if not has_keys or stale:
+            with self._fetch_lock:
+                with self._lock:
+                    stale_now = not self._keys or (time.time() - self._fetched_at) > cache_seconds
+                    if stale_now:
+                        self._last_refresh_attempt = time.time()
+                if stale_now:
+                    try:
+                        self._load(url)
+                    except Exception:
+                        with self._lock:
+                            if not self._keys:
+                                raise
+                        logger.warning("JWKS refresh failed; serving cached keys")
+            with self._lock:
                 key = self._keys.get(kid)
-            if key is None:
-                raise KeyError("unknown signing key id")
-            return key
+
+        if key is None:
+            should_refresh = False
+            with self._fetch_lock:
+                now = time.time()
+                with self._lock:
+                    key = self._keys.get(kid)
+                    if key is None and (now - self._last_refresh_attempt) >= refresh_min_interval:
+                        self._last_refresh_attempt = now
+                        should_refresh = True
+                if should_refresh:
+                    try:
+                        self._load(url)
+                    except Exception:
+                        logger.warning("JWKS refresh-on-kid-miss failed")
+                    with self._lock:
+                        key = self._keys.get(kid)
+
+        if key is None:
+            raise KeyError("unknown signing key id")
+        return key
 
     def reset(self) -> None:
         with self._lock:

@@ -81,13 +81,19 @@ class _LazyClient:
         return getattr(self._client, name)
 
 
-gemini_client: Any = _LazyClient(lambda: genai.Client())
+CALL_TIMEOUT_SECONDS = float(os.environ.get("LLM_CALL_TIMEOUT_SECONDS", "30"))
+
+
+def _make_gemini_client():
+    return genai.Client(http_options=types.HttpOptions(timeout=int(CALL_TIMEOUT_SECONDS * 1000)))
+
+
+gemini_client: Any = _LazyClient(_make_gemini_client)
 tavily_client: Any = _LazyClient(lambda: TavilyClient(api_key=os.environ.get("TAVILY_API_KEY")))
-groq_client: Any = _LazyClient(lambda: Groq(api_key=os.environ.get("GROQ_API_KEY")))
-_hf_api_key = os.environ.get("HUGGINGFACE_API_KEY")
+groq_client: Any = _LazyClient(lambda: Groq(api_key=os.environ.get("GROQ_API_KEY"), timeout=CALL_TIMEOUT_SECONDS))
 
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
-GROQ_CHAT_MODEL = os.environ.get("GROQ_CHAT_MODEL", "llama-3.1-8b-instant")
+GROQ_CHAT_MODEL = os.environ.get("GROQ_CHAT_MODEL", "qwen/qwen3.8-27b")
 PROVIDER_MODELS = {"gemini": GEMINI_MODEL, "groq": GROQ_CHAT_MODEL}
 DEFAULT_PROVIDER_ORDER = [
     p.strip() for p in os.environ.get("LLM_PROVIDER_ORDER", "gemini,groq").split(",") if p.strip()
@@ -111,7 +117,6 @@ EMBEDDING_DIM = int(os.environ.get("EMBEDDING_DIM", "384"))
 EMBEDDING_BATCH_SIZE = int(os.environ.get("EMBEDDING_BATCH_SIZE", "8"))
 EMBEDDING_MAX_CONCURRENCY = int(os.environ.get("EMBEDDING_MAX_CONCURRENCY", "4"))
 
-CALL_TIMEOUT_SECONDS = float(os.environ.get("LLM_CALL_TIMEOUT_SECONDS", "30"))
 MAX_ATTEMPTS_PER_PROVIDER = int(os.environ.get("LLM_MAX_ATTEMPTS_PER_PROVIDER", "2"))
 RETRY_BASE_DELAY_SECONDS = float(os.environ.get("LLM_RETRY_BASE_DELAY_SECONDS", "0.5"))
 RETRY_MAX_DELAY_SECONDS = float(os.environ.get("LLM_RETRY_MAX_DELAY_SECONDS", "8"))
@@ -407,6 +412,19 @@ class GenerationResult:
     error: Optional[str] = None
 
 
+def _strip_json_fences(raw: str) -> str:
+    """Strips optional ```json ... ``` markdown fences some models emit."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
 def _generate(
     prompt: str,
     purpose: str,
@@ -474,7 +492,7 @@ def _generate(
                 return GenerationResult(text=raw_text, parsed=None, provider=provider, model=model)
 
             try:
-                parsed = json.loads(raw_text)
+                parsed = json.loads(_strip_json_fences(raw_text))
                 normalized = validate(parsed) if validate else parsed
                 if validate and normalized is None:
                     raise ValueError("validate() rejected the response shape")
@@ -529,10 +547,11 @@ def generate_json(
 
 
 def _hf_embed_call(texts: List[str]) -> List[List[float]]:
+    api_key = os.environ.get("HUGGINGFACE_API_KEY")
     payload = texts[0] if len(texts) == 1 else texts
     response = requests.post(
         f"https://router.huggingface.co/hf-inference/models/{HF_EMBEDDING_MODEL}",
-        headers={"Authorization": f"Bearer {_hf_api_key}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         json={"inputs": payload},
         timeout=CALL_TIMEOUT_SECONDS,
     )
@@ -598,15 +617,29 @@ def _embed_chunk(chunk: List[str], purpose: str, run_id: Optional[str]) -> List[
             continue
 
         # Dimension mismatch is a contract violation, not a transient
-        # failure -- fail loudly, never retried, never silently coerced.
-        for v in vecs:
-            _assert_dim(v, context=purpose)
+        # failure -- log + trip breaker, fail loudly, never retried.
+        try:
+            for v in vecs:
+                _assert_dim(v, context=purpose)
+        except EmbeddingDimensionError:
+            latency_ms = int((time.time() - t0) * 1000)
+            breaker.record_failure()
+            _log_call(EMBEDDING_PROVIDER_LABEL, EMBEDDING_MODEL, purpose, latency_ms, "error", run_id=run_id)
+            raise
 
         latency_ms = int((time.time() - t0) * 1000)
         breaker.record_success()
         est_tokens = sum(model_prices.estimate_tokens(t) for t in chunk)
+        est_cost = model_prices.estimate_cost_usd(EMBEDDING_MODEL, est_tokens, 0)
         _log_call(
-            EMBEDDING_PROVIDER_LABEL, EMBEDDING_MODEL, purpose, latency_ms, "ok", run_id=run_id, est_tokens=est_tokens
+            EMBEDDING_PROVIDER_LABEL,
+            EMBEDDING_MODEL,
+            purpose,
+            latency_ms,
+            "ok",
+            run_id=run_id,
+            est_tokens=est_tokens,
+            est_cost_usd=est_cost,
         )
         return vecs
 

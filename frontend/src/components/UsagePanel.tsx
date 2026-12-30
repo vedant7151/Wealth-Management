@@ -24,6 +24,10 @@ export function UsagePanel({ getToken }: { getToken?: GetToken }) {
 
   if (!usage || usage.providers.length === 0) return null;
 
+  const openBreakers = Object.entries(usage.circuit_breakers)
+    .filter(([, state]) => Boolean((state as { open?: boolean } | null)?.open))
+    .map(([name]) => name);
+
   return (
     <section className="usage-panel">
       <h2 className="section-heading">Usage &amp; Cost (today)</h2>
@@ -51,7 +55,10 @@ export function UsagePanel({ getToken }: { getToken?: GetToken }) {
           ))}
         </tbody>
       </table>
-      <p className="usage-panel-note">Costs are rough estimates, not billing data. Circuit breakers: {Object.keys(usage.circuit_breakers).length ? JSON.stringify(usage.circuit_breakers) : 'all closed'}.</p>
+      <p className="usage-panel-note">
+        Costs are rough estimates, not billing data. Circuit breakers:{' '}
+        {openBreakers.length ? `open (${openBreakers.join(', ')})` : 'all closed'}.
+      </p>
     </section>
   );
 }

@@ -17,7 +17,9 @@ recommendation for RETRIEVAL_MAX_DISTANCE.
 """
 
 import json
+import math
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -32,8 +34,10 @@ CORPUS_PATH = os.path.join(os.path.dirname(__file__), "fixtures", "retrieval_cor
 # what's actually configured today.
 CURRENT_RETRIEVAL_TOP_K = 4
 CURRENT_RETRIEVAL_MAX_DISTANCE = float(os.environ.get("RETRIEVAL_MAX_DISTANCE", "1.0"))
+RRF_K = 60
 
 K_VALUES = [1, 2, 4, 8]
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def load_corpus():
@@ -81,6 +85,76 @@ def sweep_thresholds(all_pairs: list, candidate_thresholds: list) -> list:
     return results
 
 
+def _tokenize(text: str) -> list:
+    return _TOKEN_RE.findall((text or "").lower())
+
+
+def bm25_rank_docs_for_theme(theme: str, docs: list, k1: float = 1.5, b: float = 0.75) -> list:
+    """Pure-Python BM25 ranking over the fixture corpus (mirrors lexical
+    retrieval in agent.py's hybrid Postgres FTS query)."""
+    q_tokens = _tokenize(theme)
+    doc_tokens = [_tokenize(d["content"]) for d in docs]
+    n_docs = len(docs) or 1
+    avgdl = sum(len(t) for t in doc_tokens) / n_docs or 1.0
+
+    df: dict = {}
+    for toks in doc_tokens:
+        for tok in set(toks):
+            df[tok] = df.get(tok, 0) + 1
+
+    scored = []
+    for doc, toks in zip(docs, doc_tokens):
+        tf: dict = {}
+        for tok in toks:
+            tf[tok] = tf.get(tok, 0) + 1
+        dl = len(toks)
+        score = 0.0
+        for tok in q_tokens:
+            freq = tf.get(tok, 0)
+            if freq == 0:
+                continue
+            idf = math.log((n_docs - df[tok] + 0.5) / (df[tok] + 0.5) + 1.0)
+            denom = freq + k1 * (1.0 - b + b * dl / avgdl)
+            score += idf * (freq * (k1 + 1.0)) / denom
+        scored.append({**doc, "bm25_score": score})
+    scored.sort(key=lambda d: (-d["bm25_score"], d["id"]))
+    return scored
+
+
+def rrf_fuse(dense_ranked: list, lexical_ranked: list, k: int = RRF_K) -> list:
+    """Reciprocal Rank Fusion (RRF), matching backend/agent.py's rrf_fuse."""
+    scores: dict = {}
+    by_id: dict = {}
+    for rank, d in enumerate(dense_ranked, start=1):
+        did = d["id"]
+        scores[did] = scores.get(did, 0.0) + 1.0 / (k + rank)
+        by_id[did] = d
+    for rank, d in enumerate(lexical_ranked, start=1):
+        if d.get("bm25_score", 0.0) <= 0:
+            continue
+        did = d["id"]
+        scores[did] = scores.get(did, 0.0) + 1.0 / (k + rank)
+        by_id.setdefault(did, d)
+    fused = [{**by_id[did], "rrf_score": s} for did, s in scores.items()]
+    fused.sort(key=lambda d: (-d["rrf_score"], d.get("distance", float("inf"))))
+    return fused
+
+
+def _eval_ranker(themes: list, docs: list, rank_fn) -> dict:
+    recalls_by_k: dict = {k: [] for k in K_VALUES}
+    mrrs = []
+    for theme in themes:
+        relevant_ids = {d["id"] for d in docs if d["theme"] == theme}
+        ranked = rank_fn(theme, docs)
+        for k in K_VALUES:
+            recalls_by_k[k].append(recall_at_k(ranked, relevant_ids, k))
+        mrrs.append(reciprocal_rank(ranked, relevant_ids))
+    return {
+        "recall_at_k": {k: sum(recalls_by_k[k]) / len(themes) for k in K_VALUES},
+        "mrr": sum(mrrs) / len(themes),
+    }
+
+
 def run():
     corpus = load_corpus()
     themes = corpus["themes"]
@@ -101,6 +175,18 @@ def run():
     mean_recalls = {k: sum(per_theme[t]["recalls"][k] for t in themes) / len(themes) for k in K_VALUES}
     mean_mrr = sum(per_theme[t]["mrr"] for t in themes) / len(themes)
 
+    bm25_metrics = _eval_ranker(themes, docs, bm25_rank_docs_for_theme)
+    hybrid_metrics = _eval_ranker(
+        themes,
+        docs,
+        lambda theme, ds: rrf_fuse(rank_docs_for_theme(theme, ds), bm25_rank_docs_for_theme(theme, ds)),
+    )
+    ablation = {
+        "dense_only": {"recall_at_k": mean_recalls, "mrr": mean_mrr},
+        "bm25_only": bm25_metrics,
+        "hybrid_rrf": hybrid_metrics,
+    }
+
     distances = sorted({round(d, 4) for d, _ in all_pairs})
     candidate_thresholds = sorted(set(distances) | {CURRENT_RETRIEVAL_MAX_DISTANCE})
     sweep = sweep_thresholds(all_pairs, candidate_thresholds)
@@ -112,10 +198,11 @@ def run():
         "n_docs": len(docs),
         "recall_at_k": mean_recalls,
         "mrr": mean_mrr,
+        "ablation": ablation,
         "current_retrieval_max_distance": CURRENT_RETRIEVAL_MAX_DISTANCE,
         "current_threshold_metrics": current,
         "recommended_threshold": best,
-        "per_theme": {t: {"recalls": per_theme[t]["recalls"], "mrr": per_theme[t]["mrr"]} for t in themes},
+        "per_theme": {t: {"recalls": per_theme[t]["recalls"], "mrr": per_theme[t]['mrr']} for t in themes},
     }
     eval_common.write_metrics("retrieval", metrics_out)
 
@@ -124,6 +211,24 @@ def run():
     lines.append(f"Fixture corpus: {len(docs)} documents across {len(themes)} themes "
                  f"(`eval/fixtures/retrieval_corpus.json`), ranked with a deterministic local hashed-bag-of-words "
                  f"embedding stub (`embedding_stub.py`) -- NOT the real HuggingFace model (see Limitations).\n")
+
+    lines.append("\n**Ablation: Dense-only vs. BM25-only vs. Hybrid RRF (k=60)**:\n")
+    lines.append("| Strategy | Recall@1 | Recall@2 | Recall@4 | Recall@8 | MRR |")
+    lines.append("|---|---:|---:|---:|---:|---:|")
+    for label, key in (
+        ("Dense-only (vector L2)", "dense_only"),
+        ("BM25-only (lexical)", "bm25_only"),
+        ("Hybrid (BM25 + Dense, RRF k=60)", "hybrid_rrf"),
+    ):
+        m = ablation[key]
+        lines.append(
+            f"| {label} | {eval_common.fmt_pct(m['recall_at_k'][1])} | "
+            f"{eval_common.fmt_pct(m['recall_at_k'][2])} | "
+            f"{eval_common.fmt_pct(m['recall_at_k'][4])} | "
+            f"{eval_common.fmt_pct(m['recall_at_k'][8])} | "
+            f"{m['mrr']:.3f} |"
+        )
+    lines.append("")
 
     lines.append("\n**Recall@k (mean across themes)**:\n")
     lines.append("| k | Recall@k |")

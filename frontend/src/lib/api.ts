@@ -37,9 +37,6 @@ async function friendlyErrorMessage(res: Response): Promise<string> {
   }
   if (res.status === 429) {
     const retryAfter = Number(res.headers.get('Retry-After')) || undefined;
-    if (detail?.error === 'daily AI capacity reached') {
-      return 'Daily AI capacity reached for all clients — please try again tomorrow.';
-    }
     if (detail?.error === 'run_limit_exceeded') {
       return retryAfter
         ? `You've reached the run limit for this hour. Try again in about ${Math.ceil(retryAfter / 60)} minute(s).`
@@ -88,7 +85,7 @@ export async function updateClient(
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
-    throw new Error(detail?.detail ?? `Failed to update client (${res.status})`);
+    throw new ApiError(detail?.detail ?? `Failed to update client (${res.status})`, res.status);
   }
   return (await res.json()) as Client;
 }
@@ -101,7 +98,7 @@ export async function deleteClient(clientId: string, getToken?: () => Promise<st
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
-    throw new Error(detail?.detail ?? `Failed to delete client (${res.status})`);
+    throw new ApiError(detail?.detail ?? `Failed to delete client (${res.status})`, res.status);
   }
 }
 
@@ -116,7 +113,7 @@ export async function createClient(
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
-    throw new Error(detail?.detail ?? `Failed to create client (${res.status})`);
+    throw new ApiError(detail?.detail ?? `Failed to create client (${res.status})`, res.status);
   }
   return (await res.json()) as Client;
 }
@@ -144,9 +141,11 @@ export async function startRun(
 /** Full URL for the SSE progress stream of one run -- EventSource doesn't
  * support custom headers, so auth has to travel as a query param here
  * rather than an Authorization header (see RunProgress.tsx). */
-export function runEventsUrl(runId: string, token?: string | null): string {
-  const url = new URL(`${API_BASE}/api/runs/${runId}/events`);
+export function runEventsUrl(runId: string, token?: string | null, lastEventId?: number): string {
+  const base = API_BASE || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+  const url = new URL(`${base}/api/runs/${runId}/events`);
   if (token) url.searchParams.set('token', token);
+  if (lastEventId && lastEventId > 0) url.searchParams.set('last_event_id', String(lastEventId));
   return url.toString();
 }
 
@@ -205,6 +204,34 @@ export async function fetchMyLimits(getToken?: () => Promise<string | null>): Pr
     };
   } catch {
     return null;
+  }
+}
+
+export async function fetchThemePreference(
+  getToken?: () => Promise<string | null>
+): Promise<'light' | 'dark' | null> {
+  try {
+    const res = await fetch(`${API_BASE}/api/me/preferences`, { headers: await authHeaders(getToken) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { theme?: string | null };
+    return data.theme === 'light' || data.theme === 'dark' ? data.theme : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveThemePreference(
+  theme: 'light' | 'dark',
+  getToken?: () => Promise<string | null>
+): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/api/me/preferences`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...(await authHeaders(getToken)) },
+      body: JSON.stringify({ theme })
+    });
+  } catch {
+    // Non-fatal: theme still applies in memory for the current session.
   }
 }
 
@@ -287,7 +314,7 @@ export async function downloadBriefingPdf(
   document.body.appendChild(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function fetchHoldings(clientId: string, getToken?: () => Promise<string | null>): Promise<Holding[]> {

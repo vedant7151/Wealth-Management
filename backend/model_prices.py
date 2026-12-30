@@ -16,12 +16,16 @@ MODEL_PRICES_PER_MILLION_TOKENS = {
     "gemini-3.6-flash": {"input": 0.075, "output": 0.30},
     "llama-3.1-8b-instant": {"input": 0.05, "output": 0.08},
     "llama-3.1-70b-versatile": {"input": 0.59, "output": 0.79},
+    "qwen/qwen3.8-27b": {"input": 0.0, "output": 0.0},
+    "openai/gpt-oss-20b": {"input": 0.0, "output": 0.0},
     # Classifier model, not priced per-token the way a chat model is --
     # treated as negligible/zero for this estimate.
     "meta-llama/llama-prompt-guard-2-86m": {"input": 0.0, "output": 0.0},
     # HuggingFace inference-router embeddings -- free tier in this project
     # today; treated as zero for the estimate (update if that changes).
     "BAAI/bge-small-en-v1.5": {"input": 0.0, "output": 0.0},
+    # Gemini embeddings (ESTIMATE; input-only, billed per token on paid tier).
+    "gemini-embedding-001": {"input": 0.15, "output": 0.0},
     # Tavily is priced per-search, not per-token; see TAVILY_PRICE_PER_SEARCH_USD.
 }
 

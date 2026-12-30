@@ -30,8 +30,17 @@ export function RunProgress({ runId, getToken, onDone }: RunProgressProps) {
   const [connectionState, setConnectionState] = useState<'connecting' | 'live' | 'polling'>('connecting');
   const doneRef = useRef(false);
   const lastEventIdRef = useRef(0);
+  const onDoneRef = useRef(onDone);
+  const getTokenRef = useRef(getToken);
+  useEffect(() => {
+    onDoneRef.current = onDone;
+    getTokenRef.current = getToken;
+  }, [onDone, getToken]);
 
   useEffect(() => {
+    doneRef.current = false;
+    lastEventIdRef.current = 0;
+
     let cancelled = false;
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -41,14 +50,14 @@ export function RunProgress({ runId, getToken, onDone }: RunProgressProps) {
     const finish = (status: RunLogStatus, briefingId: string | null) => {
       if (doneRef.current) return;
       doneRef.current = true;
-      onDone({ status, briefingId });
+      onDoneRef.current({ status, briefingId });
     };
 
     const startPollingFallback = () => {
       setConnectionState('polling');
       const poll = async () => {
         if (cancelled || doneRef.current) return;
-        const run = await fetchRun(runId, getToken);
+        const run = await fetchRun(runId, getTokenRef.current);
         if (run && (run.status === 'success' || run.status === 'failed')) {
           finish(run.status, run.briefingId);
           return;
@@ -60,8 +69,8 @@ export function RunProgress({ runId, getToken, onDone }: RunProgressProps) {
 
     const connect = async () => {
       if (cancelled) return;
-      const token = getToken ? await getToken().catch(() => null) : null;
-      const url = runEventsUrl(runId, token) + (lastEventIdRef.current ? `&last_event_id=${lastEventIdRef.current}` : '');
+      const token = getTokenRef.current ? await getTokenRef.current().catch(() => null) : null;
+      const url = runEventsUrl(runId, token, lastEventIdRef.current);
 
       try {
         es = new EventSource(url);
@@ -83,7 +92,7 @@ export function RunProgress({ runId, getToken, onDone }: RunProgressProps) {
         } catch {
           return;
         }
-        setEvents((prev) => [...prev, parsed]);
+        setEvents((prev) => (prev.some((e) => e.seq === parsed.seq) ? prev : [...prev, parsed]));
         if (parsed.type === 'done') {
           es?.close();
           finish(parsed.status ?? 'failed', parsed.briefing_id ?? null);
@@ -112,7 +121,6 @@ export function RunProgress({ runId, getToken, onDone }: RunProgressProps) {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (pollTimer) clearTimeout(pollTimer);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runId]);
 
   const nodeEvents = events.filter((e) => e.type === 'node');

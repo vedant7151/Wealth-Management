@@ -193,3 +193,26 @@ def test_recover_stuck_runs_marks_stale_running_rows_failed():
     assert recovered == 1
     assert str(mock_db.runlog.find_unique(where={"id": stale_row.id}).status) == "failed"
     assert str(mock_db.runlog.find_unique(where={"id": fresh_row.id}).status) == "running"
+
+
+def test_failed_saved_briefing_marks_run_log_failed_not_success(monkeypatch):
+    db = FakeSchedulerDB()
+    failed_briefing = type("B", (), {"id": "b-failed", "status": "failed"})()
+
+    class FakeFailedBriefingTable:
+        def find_first(self, where=None):
+            return failed_briefing
+
+    db.briefing = FakeFailedBriefingTable()
+    profiles = [{"id": "client-z", "themes": ["Semiconductors"]}]
+    monkeypatch.setattr(scheduler, "run_agent", lambda profile, run_log_id: "Briefing generation failed today.")
+
+    result = asyncio.run(scheduler.run_all_clients(profiles, FakeStep(), db=db))
+
+    assert result["briefings_processed"] == 0
+    assert result["failures"] == [{"client_id": "client-z", "error": "writer_failed"}]
+    saved_run = next(iter(db.runlog.rows.values()))
+    assert saved_run.status == "failed"
+    assert saved_run.errorCode == "writer_failed"
+    assert saved_run.briefingId == "b-failed"
+    assert saved_run.durationMs is not None

@@ -92,6 +92,40 @@ def test_email_delivery_is_idempotent_per_briefing_and_recipient(api_client, fak
     assert len(fake_db.deliverylog._rows) == 1
 
 
+def test_email_delivery_failed_attempt_can_be_retried(api_client, fake_db, monkeypatch):
+    import api
+
+    monkeypatch.setenv("EMAIL_DELIVERY_ENABLED", "true")
+    monkeypatch.setenv("EMAIL_ALLOWED_RECIPIENT_DOMAINS", "ourfirm.com")
+    attempts = {"n": 0}
+
+    def flaky_send(*a, **k):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return delivery.DeliveryResult(sent=False, error="temporary SMTP error")
+        return delivery.DeliveryResult(sent=True)
+
+    monkeypatch.setattr(api.delivery, "send_email", flaky_send)
+    fake_db.clientprofile._store["c1"] = FakeClientProfile("c1", clerkUserId="owner-A")
+    fake_db.briefing._rows.append(FakeBriefing("b1", "c1", status="approved"))
+    client = api_client(user_id="owner-A")
+
+    first = client.post("/api/briefings/b1/deliver", json={"recipient": "advisor@ourfirm.com"})
+    assert first.status_code == 502
+    assert fake_db.deliverylog._rows[0].status == "failed"
+
+    second = client.post("/api/briefings/b1/deliver", json={"recipient": "advisor@ourfirm.com"})
+    assert second.status_code == 200
+    assert second.json() == {"sent": True}
+    assert len(fake_db.deliverylog._rows) == 1
+    assert fake_db.deliverylog._rows[0].status == "sent"
+
+    third = client.post("/api/briefings/b1/deliver", json={"recipient": "advisor@ourfirm.com"})
+    assert third.status_code == 200
+    assert third.json() == {"already_sent": True, "status": "sent"}
+    assert attempts["n"] == 2
+
+
 def test_pdf_download_is_owner_only(api_client, fake_db):
     fake_db.clientprofile._store["c1"] = FakeClientProfile("c1", clerkUserId="owner-A")
     fake_db.briefing._rows.append(FakeBriefing("b1", "c1", status="compliant"))
@@ -111,3 +145,14 @@ def test_pdf_download_returns_pdf_bytes(api_client, fake_db):
     assert res.status_code == 200
     assert res.headers["content-type"] == "application/pdf"
     assert res.content.startswith(b"%PDF")
+
+
+def test_render_briefing_pdf_escapes_xml_special_chars_in_client_name_and_headings():
+    briefing = {
+        "content": "# Q&A <Market> Brief\n## S&P 500 & Bonds\nAT&T rose <1%.",
+        "status": "approved",
+        "createdAt": "2026-11-12T00:00:00Z",
+        "citations": [{"url": "https://example.com/a?x=1&y=2", "title": "AT&T <News>"}],
+    }
+    pdf_bytes = delivery.render_briefing_pdf(briefing, "Smith & Co <VIP>")
+    assert pdf_bytes.startswith(b"%PDF")

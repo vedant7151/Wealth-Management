@@ -73,6 +73,11 @@ RETRIEVAL_MAX_AGE_SQL_INTERVAL = "48 hours"
 # against a labeled eval set (that's Phase 4's job) -- env-overridable so it
 # can be adjusted without a code change in the meantime.
 RETRIEVAL_MAX_DISTANCE = float(os.environ.get("RETRIEVAL_MAX_DISTANCE", "1.0"))
+# Hybrid search fuses pgvector L2 similarity with Postgres full-text search
+# via Reciprocal Rank Fusion (RRF), improving recall for exact tickers/acronyms
+# (e.g. NVDA, BRK.B, CPI) without any extra external service.
+HYBRID_SEARCH_ENABLED = os.environ.get("HYBRID_SEARCH_ENABLED", "true").lower() == "true"
+RRF_K = int(os.environ.get("RRF_K", "60"))
 
 # Chunking settings for article text ingested into DocumentChunk.
 CHUNK_SIZE = 700
@@ -574,6 +579,7 @@ def researcher_node(state: GraphState) -> dict:
                 for idx, chunk in enumerate(chunk_text(content)):
                     pending.append((url, item.get("title"), item.get("published_date"), idx, chunk))
 
+            added_for_query = 0
             if pending:
                 try:
                     vectors = llm_client.embed_batch([p[4] for p in pending], purpose="chunk_embedding", run_id=run_id)
@@ -596,20 +602,25 @@ def researcher_node(state: GraphState) -> dict:
                             json.dumps(chunk_emb),
                         )
                         stats["chunks_added"] += 1
+                        added_for_query += 1
                     except Exception as chunk_err:
                         log.warning(f"Failed to store chunk for {url}: {chunk_err}")
 
-            # Mark this query as ingested so a near-duplicate query within
-            # the cache window skips re-fetching and re-embedding.
-            db.execute_raw(
-                """
-                INSERT INTO "SearchCache" ("id", "query", "queryEmbedding", "results", "createdAt")
-                VALUES (gen_random_uuid(), $1, $2::vector, $3::json, NOW())
-                """,
-                q,
-                json.dumps(emb),
-                json.dumps({"queried": True}),
-            )
+            # Mark this query as ingested only when either Tavily had no fresh
+            # items to store or at least one chunk succeeded -- otherwise a
+            # transient embedding/DB failure would poison the cache for 4h.
+            if not pending or added_for_query > 0:
+                db.execute_raw(
+                    """
+                    INSERT INTO "SearchCache" ("id", "query", "queryEmbedding", "results", "createdAt")
+                    VALUES (gen_random_uuid(), $1, $2::vector, $3::json, NOW())
+                    """,
+                    q,
+                    json.dumps(emb),
+                    json.dumps({"queried": True}),
+                )
+            else:
+                log.warning(f"Skipping SearchCache insert for '{q}': 0 of {len(pending)} chunk(s) stored")
         except Exception as e:
             stats["tavily_failed"] += 1
             log.warning(f"Tavily search error for {q}: {str(e)}")
@@ -623,11 +634,112 @@ def researcher_node(state: GraphState) -> dict:
     }
 
 
+def rrf_fuse(dense_rows: List[dict], lexical_rows: List[dict], k: int = RRF_K) -> List[dict]:
+    """Reciprocal Rank Fusion (RRF) over two ranked lists of chunk dicts
+    keyed by `id`. Higher `rrf_score` = better. Preserves all fields from
+    the matching rows (including `distance` and `fts_rank`)."""
+    scores: dict = {}
+    by_id: dict = {}
+    for rank, row in enumerate(dense_rows, start=1):
+        rid = row.get("id")
+        if rid is None:
+            continue
+        scores[rid] = scores.get(rid, 0.0) + 1.0 / (k + rank)
+        by_id[rid] = {**row, "dense_rank": rank}
+    for rank, row in enumerate(lexical_rows, start=1):
+        rid = row.get("id")
+        if rid is None:
+            continue
+        scores[rid] = scores.get(rid, 0.0) + 1.0 / (k + rank)
+        if rid in by_id:
+            by_id[rid]["fts_rank"] = rank
+        else:
+            by_id[rid] = {**row, "fts_rank": rank}
+    fused = [{**by_id[rid], "rrf_score": score} for rid, score in scores.items()]
+    fused.sort(key=lambda r: (-r["rrf_score"], r.get("distance") if r.get("distance") is not None else float("inf")))
+    return fused
+
+
+def _retrieve_candidates_for_theme(db, theme: str, theme_emb: List[float]) -> List[dict]:
+    """Runs hybrid (pgvector L2 + Postgres FTS fused with RRF) retrieval when
+    HYBRID_SEARCH_ENABLED and talking to Postgres; falls back cleanly to
+    dense-only on MockDB or if the hybrid query errors."""
+    is_mock = isinstance(db, MockDB)
+    if HYBRID_SEARCH_ENABLED and not is_mock:
+        try:
+            # nosec B608: interpolates only module constants (fixed interval, int LIMIT/RRF_K); theme/emb are bound params
+            return db_utils.query_with_timeout(
+                db,
+                f"""
+                WITH dense AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (ORDER BY embedding <-> $1::vector) AS dense_rank
+                    FROM "DocumentChunk"
+                    WHERE "createdAt" >= NOW() - INTERVAL '{RETRIEVAL_MAX_AGE_SQL_INTERVAL}'
+                    ORDER BY embedding <-> $1::vector
+                    LIMIT {RETRIEVAL_CANDIDATES_PER_THEME}
+                ),
+                lexical AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               ORDER BY ts_rank_cd(
+                                   to_tsvector('english', coalesce("title", '') || ' ' || "content"),
+                                   plainto_tsquery('english', $2)
+                               ) DESC
+                           ) AS fts_rank
+                    FROM "DocumentChunk"
+                    WHERE "createdAt" >= NOW() - INTERVAL '{RETRIEVAL_MAX_AGE_SQL_INTERVAL}'
+                      AND to_tsvector('english', coalesce("title", '') || ' ' || "content")
+                          @@ plainto_tsquery('english', $2)
+                    LIMIT {RETRIEVAL_CANDIDATES_PER_THEME}
+                ),
+                fused AS (
+                    SELECT COALESCE(d.id, l.id) AS id,
+                           d.dense_rank,
+                           l.fts_rank,
+                           COALESCE(1.0 / ({RRF_K} + d.dense_rank), 0.0)
+                             + COALESCE(1.0 / ({RRF_K} + l.fts_rank), 0.0) AS rrf_score
+                    FROM dense d
+                    FULL OUTER JOIN lexical l ON d.id = l.id
+                )
+                SELECT c.id, c.url, c.title, c."publishedDate", c.content,
+                       c.embedding <-> $1::vector AS distance,
+                       f.dense_rank,
+                       f.fts_rank,
+                       f.rrf_score
+                FROM fused f
+                JOIN "DocumentChunk" c ON c.id = f.id
+                ORDER BY f.rrf_score DESC, distance ASC
+                LIMIT {RETRIEVAL_CANDIDATES_PER_THEME}
+                """,
+                theme_emb,
+                theme,
+                timeout_ms=VECTOR_QUERY_TIMEOUT_MS,
+            )
+        except Exception:
+            # Fall back to dense-only below (e.g. unit-test fakes expecting 1 param).
+            pass
+
+    # nosec B608: interpolates only module constants (fixed interval, int LIMIT); theme text is a bound param
+    return db_utils.query_with_timeout(
+        db,
+        f"""
+        SELECT id, url, title, "publishedDate", content, embedding <-> $1::vector AS distance
+        FROM "DocumentChunk"
+        WHERE "createdAt" >= NOW() - INTERVAL '{RETRIEVAL_MAX_AGE_SQL_INTERVAL}'
+        ORDER BY distance
+        LIMIT {RETRIEVAL_CANDIDATES_PER_THEME}
+        """,
+        theme_emb,
+        timeout_ms=VECTOR_QUERY_TIMEOUT_MS,
+    )
+
+
 def retriever_node(state: GraphState) -> dict:
     """The actual RAG retrieval step: for each portfolio theme, embeds the
-    theme and does a top-k pgvector similarity search over DocumentChunk,
-    drops chunks beyond RETRIEVAL_MAX_DISTANCE, and selects whole chunks
-    (not a raw character slice) up to CONTEXT_CHAR_BUDGET."""
+    theme and runs hybrid search (pgvector L2 + Postgres FTS fused via RRF,
+    falling back to dense-only when disabled/offline), drops stale or
+    irrelevant chunks, and selects whole chunks up to CONTEXT_CHAR_BUDGET."""
     log = get_node_logger(state, "retriever")
     log.info("Node: retriever_node")
     themes = state.get("portfolio_themes", [])
@@ -638,24 +750,13 @@ def retriever_node(state: GraphState) -> dict:
     seen_urls = {c["url"] for c in current_citations}
     candidates = []  # list of (theme, row) in priority order
     theme_coverage = {}
+    lexical_hits = 0
 
     for theme in themes:
         rows = []
         try:
             theme_emb = llm_client.embed_text(theme, purpose="theme_embedding", run_id=state.get("run_id"))
-            # nosec B608: interpolates only module constants (fixed interval, int LIMIT); theme text is a bound param
-            rows = db_utils.query_with_timeout(
-                db,
-                f"""
-                SELECT id, url, title, "publishedDate", content, embedding <-> $1::vector AS distance
-                FROM "DocumentChunk"
-                WHERE "createdAt" >= NOW() - INTERVAL '{RETRIEVAL_MAX_AGE_SQL_INTERVAL}'
-                ORDER BY distance
-                LIMIT {RETRIEVAL_CANDIDATES_PER_THEME}
-                """,
-                theme_emb,
-                timeout_ms=VECTOR_QUERY_TIMEOUT_MS,
-            )
+            rows = _retrieve_candidates_for_theme(db, theme, theme_emb)
         except Exception as e:
             log.warning(f"Retrieval error for theme '{theme}': {e}")
 
@@ -663,8 +764,13 @@ def retriever_node(state: GraphState) -> dict:
         kept = 0
         for row in rows or []:
             distance = row.get("distance")
-            if distance is not None and distance > RETRIEVAL_MAX_DISTANCE:
+            has_lexical_match = row.get("fts_rank") is not None
+            # Keep chunks that pass the dense similarity cutoff OR matched
+            # lexically via full-text search (protects exact ticker hits).
+            if distance is not None and distance > RETRIEVAL_MAX_DISTANCE and not has_lexical_match:
                 continue
+            if has_lexical_match:
+                lexical_hits += 1
             # Recency by PUBLISH date (createdAt only says when we ingested it).
             # Rows with no publishedDate are kept only if the caller's data has
             # none at all (offline fixtures); live Tavily news always has one,
@@ -749,6 +855,7 @@ def retriever_node(state: GraphState) -> dict:
     gathered_news = "\n\n".join(context_parts)
     log.info(
         f"Retrieved {len(new_citations)} new citation(s) across {len(themes)} theme(s); "
+        f"hybrid={HYBRID_SEARCH_ENABLED}; lexical_hits={lexical_hits}; "
         f"coverage={theme_coverage}; context_chars={total_chars}"
     )
 
@@ -986,8 +1093,9 @@ def save_node(state: GraphState) -> dict:
 
     if client_id and briefing:
         db = get_db()
-        try:
-            br_rec = db.briefing.create(
+
+        def _write_all(target):
+            br_rec = target.briefing.create(
                 data={
                     "content": briefing,
                     "clientProfileId": client_id,
@@ -998,9 +1106,12 @@ def save_node(state: GraphState) -> dict:
                 }
             )
             for cit in citations:
-                db.citation.create(
+                cit_url = cit.get("url")
+                if not cit_url:
+                    continue
+                target.citation.create(
                     data={
-                        "url": cit.get("url"),
+                        "url": cit_url,
                         "title": cit.get("title"),
                         "publishedDate": cit.get("publishedDate"),
                         "briefingId": br_rec.id,
@@ -1012,7 +1123,7 @@ def save_node(state: GraphState) -> dict:
             # BriefingRevision docstring). revision_history accumulated one
             # entry per writer-draft + critic-verdict cycle during the run.
             for entry in revision_history:
-                db.briefingrevision.create(
+                target.briefingrevision.create(
                     data={
                         "briefingId": br_rec.id,
                         "revisionIndex": entry["revision_index"],
@@ -1022,6 +1133,15 @@ def save_node(state: GraphState) -> dict:
                         "isCompliant": entry["is_compliant"],
                     }
                 )
+            return br_rec
+
+        try:
+            tx_factory = getattr(db, "tx", None)
+            if tx_factory is not None:
+                with tx_factory() as tx:
+                    br_rec = _write_all(tx)
+            else:
+                br_rec = _write_all(db)
             audit.log_event(
                 db,
                 action="briefing_finalized",

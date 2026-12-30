@@ -76,6 +76,24 @@ def test_stale_lock_is_reclaimable_after_ttl():
     assert ratelimit.try_lock(key, ttl_seconds=10, now=now + 11) is True
 
 
+def test_lock_owner_prevents_stale_holder_from_releasing_newer_lock():
+    key = "run:client-owner"
+    now = 6_500_000.0
+    assert ratelimit.try_lock(key, ttl_seconds=10, now=now, owner="run-a") is True
+    # Run A stalls past TTL; Run B legitimately acquires the lock.
+    assert ratelimit.try_lock(key, ttl_seconds=10, now=now + 11, owner="run-b") is True
+    # Run A finishes late and tries to release -- must NOT drop Run B's lock.
+    ratelimit.release_lock(key, owner="run-a")
+    assert ratelimit.try_lock(key, ttl_seconds=10, now=now + 12, owner="run-c") is False
+    # Run B releasing with its own token frees the lock.
+    ratelimit.release_lock(key, owner="run-b")
+    assert ratelimit.try_lock(key, ttl_seconds=10, now=now + 13, owner="run-c") is True
+
+
+def test_default_lock_ttl_exceeds_run_timeout():
+    assert ratelimit.RUN_LOCK_TTL_SECONDS > ratelimit.RUN_TIMEOUT_SECONDS
+
+
 def test_daily_llm_budget_is_global_and_rejects_once_exhausted():
     now = 7_000_000.0
     for i in range(ratelimit.DAILY_LLM_BUDGET):

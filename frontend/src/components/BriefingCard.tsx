@@ -28,9 +28,17 @@ function getDomain(url: string): string {
 // Fallback display name when a citation has no article title (e.g. older
 // rows saved before Citation.title existed): derive something readable
 // from the domain, e.g. "reuters.com" -> "Reuters".
+const TWO_PART_TLDS = new Set(['co.uk', 'org.uk', 'gov.uk', 'com.au', 'co.jp', 'co.in', 'com.br']);
+
 function prettifySourceName(domain: string): string {
   const parts = domain.split('.');
-  const core = parts.length > 2 ? parts[parts.length - 2] : parts[0];
+  const lastTwo = parts.slice(-2).join('.').toLowerCase();
+  const core =
+    parts.length > 2 && TWO_PART_TLDS.has(lastTwo)
+      ? parts[parts.length - 3]
+      : parts.length > 2
+        ? parts[parts.length - 2]
+        : parts[0];
   return core
     .split('-')
     .filter(Boolean)
@@ -117,10 +125,11 @@ export function BriefingCard({ briefing, index, getToken, onBriefingUpdated }: B
               {briefing.citations.map((citation) => {
                 const domain = getDomain(citation.url);
                 const sourceName = citation.title?.trim() || prettifySourceName(domain);
+                const href = safeHttpUrl(citation.url);
                 return (
                   <li key={citation.url}>
-                    {safeHttpUrl(citation.url) ? (
-                      <a href={safeHttpUrl(citation.url)!} target="_blank" rel="noopener noreferrer">
+                    {href ? (
+                      <a href={href} target="_blank" rel="noopener noreferrer">
                         {sourceName}
                       </a>
                     ) : (

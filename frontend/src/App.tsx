@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import { ClerkProvider, SignedIn, SignedOut, SignInButton, UserButton, useAuth } from '@clerk/clerk-react';
 import './index.css';
@@ -14,7 +14,17 @@ import { RunProgress } from './components/RunProgress';
 import { RunHistory } from './components/RunHistory';
 import { HoldingsUpload } from './components/HoldingsUpload';
 import { UsagePanel } from './components/UsagePanel';
-import { createClient, fetchClientBriefings, fetchClients, fetchMyLimits, fetchServerDemoMode, startRun } from './lib/api';
+import { ReviewQueue } from './components/ReviewQueue';
+import { ApproachLanding, HomeLanding, InsightsLanding, type PageRoute } from './components/LandingPages';
+import {
+  createClient,
+  fetchClientBriefings,
+  fetchClients,
+  fetchMyLimits,
+  fetchReviewQueue,
+  fetchServerDemoMode,
+  startRun
+} from './lib/api';
 import { CLERK_PUBLISHABLE_KEY, isClerkConfigured } from './auth/clerk';
 import type { Briefing, Client, ClientBriefingsResponse, RunLimitInfo } from './types';
 
@@ -33,9 +43,21 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
   const [clientsLoaded, setClientsLoaded] = useState(false);
   const [briefingError, setBriefingError] = useState<string | null>(null);
   const [runLimit, setRunLimit] = useState<RunLimitInfo | null>(null);
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeRun, setActiveRun] = useState<{ runId: string; clientId: string } | null>(null);
   const [runHistoryRefresh, setRunHistoryRefresh] = useState(0);
   const [serverDemoMode, setServerDemoMode] = useState<'true' | 'false' | 'auto' | null>(null);
+  const [page, setPage] = useState<PageRoute>('home');
+  const [reviewCount, setReviewCount] = useState(0);
+  const [reviewRefresh, setReviewRefresh] = useState(0);
+  const selectedClientIdRef = useRef<string | null>(selectedClientId);
+  useEffect(() => {
+    selectedClientIdRef.current = selectedClientId;
+  }, [selectedClientId]);
+
+  const handleSelectClient = useCallback((id: string) => {
+    setBriefingError(null);
+    setSelectedClientId(id);
+  }, []);
 
   const reloadClients = useCallback(
     async (selectId?: string) => {
@@ -66,6 +88,9 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
     });
     fetchServerDemoMode().then((mode) => {
       if (!cancelled) setServerDemoMode(mode);
+    });
+    fetchReviewQueue(getToken).then((rows) => {
+      if (!cancelled) setReviewCount(rows.length);
     });
     return () => {
       cancelled = true;
@@ -108,15 +133,16 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
 
   const handleClientDeleted = async () => {
     setBriefingData(null);
-    setActiveRunId(null);
+    setActiveRun(null);
     await reloadClients();
   };
 
   const handleRunBriefing = async () => {
-    if (!selectedClientId) return;
+    const clientId = selectedClientId;
+    if (!clientId) return;
     try {
-      const { runId, runLimit: updatedLimit } = await startRun(selectedClientId, getToken);
-      setActiveRunId(runId);
+      const { runId, runLimit: updatedLimit } = await startRun(clientId, getToken);
+      setActiveRun({ runId, clientId });
       if (updatedLimit) setRunLimit(updatedLimit);
     } finally {
       fetchMyLimits(getToken).then((limits) => {
@@ -127,19 +153,25 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
 
   const handleRunDone = useCallback(
     async ({ status }: { status: string; briefingId: string | null }) => {
-      setActiveRunId(null);
+      const runClientId = activeRun?.clientId ?? null;
+      setActiveRun(null);
       setRunHistoryRefresh((n) => n + 1);
-      if (status === 'success' && selectedClientId) {
+      setReviewRefresh((n) => n + 1);
+      if (status === 'success' && runClientId && selectedClientIdRef.current === runClientId) {
         try {
-          const data = await fetchClientBriefings(selectedClientId, getToken);
-          setBriefingData(data);
+          const data = await fetchClientBriefings(runClientId, getToken);
+          if (selectedClientIdRef.current === runClientId) {
+            setBriefingData(data);
+          }
         } catch (err) {
-          setBriefingError(err instanceof Error ? err.message : 'Could not reload briefings.');
+          if (selectedClientIdRef.current === runClientId) {
+            setBriefingError(err instanceof Error ? err.message : 'Could not reload briefings.');
+          }
         }
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [selectedClientId]
+    [activeRun?.clientId]
   );
 
   const handleBriefingUpdated = useCallback((updated: Briefing) => {
@@ -155,25 +187,72 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
   const briefingsLoading =
     !clientsLoaded || (selectedClientId !== null && briefingData?.client.id !== selectedClientId);
 
+  const isWorkspacePage = page === 'workspace' || page === 'review';
+
   return (
     <div className="layout">
-      <header className="header">
-        <div className="header-brand">
-          <div className="header-mark" aria-hidden="true">
-            WA
+      <header className="jb-header">
+        <div className="jb-header-inner">
+          <button type="button" className="jb-brand" onClick={() => setPage('home')}>
+            <span className="jb-brand-wordmark">Wealth Intelligence</span>
+            <span className="jb-brand-rule" aria-hidden="true" />
+            <span className="jb-brand-sub">Private Advisory Research</span>
+          </button>
+
+          <nav className="jb-nav" aria-label="Primary navigation">
+            {(
+              [
+                ['home', 'Overview'],
+                ['insights', 'Insights'],
+                ['approach', 'Methodology'],
+                ['workspace', 'Workspace'],
+                ['review', reviewCount > 0 ? `Review queue (${reviewCount})` : 'Review queue']
+              ] as [PageRoute, string][]
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={`jb-nav-link${page === key ? ' is-active' : ''}`}
+                aria-current={page === key ? 'page' : undefined}
+                onClick={() => setPage(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="header-actions">
+            {authArea}
+            <ThemeToggle />
           </div>
-          <div>
-            <h1 className="header-title">Wealth Intelligence Agent</h1>
-            <p className="header-subtitle">Autonomous research &amp; compliance briefings</p>
-          </div>
-        </div>
-        <div className="header-actions">
-          {authArea}
-          <ThemeToggle />
         </div>
       </header>
 
+      {page === 'home' && <HomeLanding onNavigate={setPage} />}
+      {page === 'insights' && <InsightsLanding onNavigate={setPage} />}
+      {page === 'approach' && <ApproachLanding onNavigate={setPage} />}
+
+      {isWorkspacePage && (
       <main className="main-content">
+        <div className="jb-workspace-heading">
+          <h1 className="jb-workspace-title">{page === 'review' ? 'Compliance review queue' : 'Advisory workspace'}</h1>
+          <p className="jb-workspace-sub">
+            {page === 'review'
+              ? 'Inspect flagged spans, compare draft revisions, and record audited approvals.'
+              : 'Manage client mandates, monitor live research runs, and review morning briefings.'}
+          </p>
+        </div>
+
+        {page === 'review' ? (
+          <ReviewQueue
+            clients={clients}
+            getToken={getToken}
+            refreshToken={reviewRefresh}
+            onCountChange={setReviewCount}
+            onBriefingUpdated={handleBriefingUpdated}
+          />
+        ) : (
+          <>
         {loadError && (
           <p className="state-message" role="alert">
             {loadError}
@@ -201,7 +280,7 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
 
         <div className="toolbar">
           {clients.length > 1 && selectedClientId && (
-            <ClientSwitcher clients={clients} selectedId={selectedClientId} onSelect={setSelectedClientId} />
+            <ClientSwitcher clients={clients} selectedId={selectedClientId} onSelect={handleSelectClient} />
           )}
           <AddClientForm onCreate={handleCreateClient} />
         </div>
@@ -216,6 +295,7 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
 
         {briefingData && (
           <ClientActions
+            key={briefingData.client.id}
             client={briefingData.client}
             getToken={getToken}
             onUpdated={handleClientUpdated}
@@ -223,16 +303,21 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
           />
         )}
 
-        {selectedClientId && <HoldingsUpload clientId={selectedClientId} getToken={getToken} />}
+        {selectedClientId && <HoldingsUpload key={selectedClientId} clientId={selectedClientId} getToken={getToken} />}
 
         <UsagePanel getToken={getToken} />
 
         {selectedClientId && <RunBriefingButton onRun={handleRunBriefing} runLimit={runLimit} />}
 
-        {activeRunId && <RunProgress runId={activeRunId} getToken={getToken} onDone={handleRunDone} />}
+        {activeRun && (
+          <div hidden={activeRun.clientId !== selectedClientId}>
+            <RunProgress key={activeRun.runId} runId={activeRun.runId} getToken={getToken} onDone={handleRunDone} />
+          </div>
+        )}
 
         {selectedClientId && (
           <RunHistory
+            key={selectedClientId}
             clientId={selectedClientId}
             getToken={getToken}
             refreshToken={runHistoryRefresh}
@@ -271,10 +356,115 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
             ))}
           </AnimatePresence>
         </div>
+          </>
+        )}
       </main>
+      )}
 
-      <footer className="footer">
-        © 2026 Wealth Intelligence Agent · SEC/FINRA Compliant Reporting Architecture
+      <footer className="jb-footer">
+        <div className="jb-container jb-footer-inner">
+          <div>
+            <p className="jb-footer-brand">Wealth Intelligence</p>
+            <p className="jb-footer-copy">
+              Research preparation for licensed wealth advisors. Informational use only; not investment advice.
+            </p>
+          </div>
+          <div className="jb-footer-links">
+            <button type="button" onClick={() => setPage('home')}>Overview</button>
+            <button type="button" onClick={() => setPage('insights')}>Insights</button>
+            <button type="button" onClick={() => setPage('approach')}>Methodology</button>
+            <button type="button" onClick={() => setPage('workspace')}>Workspace</button>
+          </div>
+          <p className="jb-footer-meta">© 2026 Wealth Intelligence</p>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+function PublicSignedOutSite() {
+  const [page, setPage] = useState<'home' | 'insights' | 'approach'>('home');
+
+  return (
+    <div className="layout">
+      <header className="jb-header">
+        <div className="jb-header-inner">
+          <button type="button" className="jb-brand" onClick={() => setPage('home')}>
+            <span className="jb-brand-wordmark">Wealth Intelligence</span>
+            <span className="jb-brand-rule" aria-hidden="true" />
+            <span className="jb-brand-sub">Private Advisory Research</span>
+          </button>
+
+          <nav className="jb-nav" aria-label="Primary navigation">
+            {(
+              [
+                ['home', 'Overview'],
+                ['insights', 'Insights'],
+                ['approach', 'Methodology']
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={`jb-nav-link${page === key ? ' is-active' : ''}`}
+                aria-current={page === key ? 'page' : undefined}
+                onClick={() => setPage(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="header-actions">
+            <SignInButton mode="modal">
+              <button type="button" className="jb-btn jb-btn-primary-navy jb-btn-compact">
+                Sign in
+              </button>
+            </SignInButton>
+            <ThemeToggle />
+          </div>
+        </div>
+      </header>
+
+      {page === 'home' && (
+        <HomeLanding
+          onNavigate={(target) => {
+            if (target === 'insights' || target === 'approach' || target === 'home') setPage(target);
+          }}
+          primaryCtaSlot={
+            <SignInButton mode="modal">
+              <button type="button" className="jb-btn jb-btn-primary-light">
+                Sign in to workspace
+              </button>
+            </SignInButton>
+          }
+        />
+      )}
+      {page === 'insights' && (
+        <InsightsLanding
+          onNavigate={(target) => {
+            if (target === 'approach' || target === 'home') setPage(target);
+          }}
+        />
+      )}
+      {page === 'approach' && (
+        <ApproachLanding
+          onNavigate={(target) => {
+            if (target === 'insights' || target === 'home') setPage(target);
+          }}
+        />
+      )}
+
+      <footer className="jb-footer">
+        <div className="jb-container jb-footer-inner">
+          <div>
+            <p className="jb-footer-brand">Wealth Intelligence</p>
+            <p className="jb-footer-copy">
+              Research preparation for licensed wealth advisors. Informational use only; not investment advice.
+            </p>
+          </div>
+          <p className="jb-footer-meta">© 2026 Wealth Intelligence</p>
+        </div>
       </footer>
     </div>
   );
@@ -286,21 +476,14 @@ function AuthedDashboard() {
   return (
     <>
       <SignedOut>
-        <div className="signed-out-gate">
-          <div className="header-mark" aria-hidden="true">
-            WA
-          </div>
-          <h1>Wealth Intelligence Agent</h1>
-          <p>Sign in to view client portfolios and morning briefings.</p>
-          <SignInButton mode="modal">
-            <button type="button" className="run-briefing-button">
-              Sign in
-            </button>
-          </SignInButton>
-        </div>
+        <ThemeProvider persist={false}>
+          <PublicSignedOutSite />
+        </ThemeProvider>
       </SignedOut>
       <SignedIn>
-        <DashboardContent getToken={getToken} authArea={<UserButton afterSignOutUrl="/" />} />
+        <ThemeProvider getToken={getToken}>
+          <DashboardContent getToken={getToken} authArea={<UserButton />} />
+        </ThemeProvider>
       </SignedIn>
     </>
   );
@@ -309,12 +492,10 @@ function AuthedDashboard() {
 function App() {
   if (isClerkConfigured) {
     return (
-      <ClerkProvider publishableKey={CLERK_PUBLISHABLE_KEY!}>
-        <ThemeProvider>
-          <MotionConfig reducedMotion="user">
-            <AuthedDashboard />
-          </MotionConfig>
-        </ThemeProvider>
+      <ClerkProvider publishableKey={CLERK_PUBLISHABLE_KEY!} afterSignOutUrl="/">
+        <MotionConfig reducedMotion="user">
+          <AuthedDashboard />
+        </MotionConfig>
       </ClerkProvider>
     );
   }

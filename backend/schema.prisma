@@ -307,3 +307,10 @@ model DeliveryLog {
 
   @@unique([briefingId, recipient])
 }
+
+// Per-user UI preferences stored in Postgres instead of browser localStorage.
+model UserPreference {
+  userId    String   @id
+  theme     String   @default("light")
+  updatedAt DateTime @updatedAt
+}

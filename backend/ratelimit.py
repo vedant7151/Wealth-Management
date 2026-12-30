@@ -65,7 +65,10 @@ WRITE_LIMIT = _int_env("WRITE_LIMIT", 20)
 WRITE_WINDOW_SECONDS = 60
 DAILY_LLM_BUDGET = _int_env("DAILY_LLM_BUDGET", 18)
 DAILY_LLM_BUDGET_WINDOW_SECONDS = 86400
-RUN_LOCK_TTL_SECONDS = _int_env("RUN_LOCK_TTL_SECONDS", 300)
+RUN_TIMEOUT_SECONDS = _int_env("RUN_TIMEOUT_SECONDS", 600)
+# Must outlast RUN_TIMEOUT_SECONDS (with buffer) so an in-flight run's lock
+# never expires mid-run and lets a duplicate run or client delete slip in.
+RUN_LOCK_TTL_SECONDS = _int_env("RUN_LOCK_TTL_SECONDS", RUN_TIMEOUT_SECONDS + 60)
 # Phase 7: PDF generation and CSV holdings upload get their own limits,
 # separate from the general "write" policy, since they're heavier
 # (PDF rendering, parsing/validating a file) than an ordinary POST/PATCH.
@@ -127,18 +130,33 @@ class _InMemoryStore:
 
     def __init__(self):
         self._hits: dict[str, list[float]] = {}
-        self._locks: dict[str, float] = {}
+        self._locks: dict[str, tuple[float, Optional[str]]] = {}
         self._lock = threading.Lock()
+        self._ops = 0
+
+    def _maybe_prune(self, now: float) -> None:
+        self._ops += 1
+        if self._ops % 256 != 0:
+            return
+        max_window = max(p.window_seconds for p in POLICIES.values())
+        cutoff = now - max_window
+        for k in [k for k, v in self._hits.items() if not v or max(v) <= cutoff]:
+            self._hits.pop(k, None)
+        for k in [k for k, entry in self._locks.items() if entry[0] <= now]:
+            self._locks.pop(k, None)
 
     def hit(self, key: str, window_seconds: int, limit: int, now: Optional[float] = None) -> RateLimitResult:
         now = now if now is not None else time.time()
         with self._lock:
+            self._maybe_prune(now)
             bucket = self._hits.setdefault(key, [])
             cutoff = now - window_seconds
             bucket[:] = [t for t in bucket if t > cutoff]
             allowed = len(bucket) < limit
             if allowed:
                 bucket.append(now)
+            if not bucket:
+                self._hits.pop(key, None)
             remaining = max(0, limit - len(bucket))
             reset_at = (min(bucket) + window_seconds) if bucket else now + window_seconds
             return RateLimitResult(allowed, limit, remaining, reset_at, max(0, int(reset_at - now)))
@@ -153,18 +171,23 @@ class _InMemoryStore:
             reset_at = (min(active) + window_seconds) if active else now + window_seconds
             return RateLimitResult(len(active) < limit, limit, remaining, reset_at, max(0, int(reset_at - now)))
 
-    def try_lock(self, key: str, ttl_seconds: int, now: Optional[float] = None) -> bool:
+    def try_lock(self, key: str, ttl_seconds: int, now: Optional[float] = None, owner: Optional[str] = None) -> bool:
         now = now if now is not None else time.time()
         with self._lock:
-            expiry = self._locks.get(key)
-            if expiry is not None and expiry > now:
+            entry = self._locks.get(key)
+            if entry is not None and entry[0] > now:
                 return False
-            self._locks[key] = now + ttl_seconds
+            self._locks[key] = (now + ttl_seconds, owner)
             return True
 
-    def release_lock(self, key: str) -> None:
+    def release_lock(self, key: str, owner: Optional[str] = None) -> None:
         with self._lock:
-            self._locks.pop(key, None)
+            if owner is None:
+                self._locks.pop(key, None)
+                return
+            entry = self._locks.get(key)
+            if entry is not None and entry[1] == owner:
+                self._locks.pop(key, None)
 
     def reset(self) -> None:
         """Test helper: clear all state."""
@@ -302,16 +325,17 @@ class _PostgresStore:
         reset_at = (oldest_epoch + window_seconds) if oldest_epoch is not None else now_f + window_seconds
         return RateLimitResult(cnt < limit, limit, remaining, reset_at, max(0, int(reset_at - now_f)))
 
-    def try_lock(self, key: str, ttl_seconds: int, now: Optional[float] = None) -> bool:
+    def try_lock(self, key: str, ttl_seconds: int, now: Optional[float] = None, owner: Optional[str] = None) -> bool:
         import datetime
 
         now_dt = (
             datetime.datetime.fromtimestamp(now, tz=datetime.timezone.utc)
-            if now
+            if now is not None
             else datetime.datetime.now(datetime.timezone.utc)
         )
         stale_cutoff = now_dt - datetime.timedelta(seconds=ttl_seconds)
         lock_key = f"lock:{key}"
+        lock_id = owner or str(uuid.uuid4())
 
         def _acquire(tx):
             tx.execute_raw(
@@ -327,7 +351,7 @@ class _PostgresStore:
                 RETURNING ts
                 """,
                 lock_key,
-                str(uuid.uuid4()),
+                lock_id,
                 now_dt,
             )
 
@@ -339,10 +363,13 @@ class _PostgresStore:
             raise RateLimitStoreError(str(e)) from e
         return bool(rows)
 
-    def release_lock(self, key: str) -> None:
+    def release_lock(self, key: str, owner: Optional[str] = None) -> None:
         try:
             db = self._db()
-            db.execute_raw('DELETE FROM "RateLimitHit" WHERE key = $1', f"lock:{key}")
+            if owner is not None:
+                db.execute_raw('DELETE FROM "RateLimitHit" WHERE key = $1 AND id = $2', f"lock:{key}", owner)
+            else:
+                db.execute_raw('DELETE FROM "RateLimitHit" WHERE key = $1', f"lock:{key}")
         except Exception as e:  # noqa: BLE001
             logger.error("Failed to release lock %s: %s", key, e)
 
@@ -383,11 +410,19 @@ class _RedisStore:
     return {allowed, count, oldest_ts}
     """
 
+    _UNLOCK_SCRIPT = """
+    if redis.call('GET', KEYS[1]) == ARGV[1] then
+        return redis.call('DEL', KEYS[1])
+    end
+    return 0
+    """
+
     def __init__(self, redis_url: str):
         import redis as redis_lib
 
         self._client = redis_lib.from_url(redis_url)
         self._script = self._client.register_script(self._SCRIPT)
+        self._unlock_script = self._client.register_script(self._UNLOCK_SCRIPT)
 
     def hit(self, key: str, window_seconds: int, limit: int, now: Optional[float] = None) -> RateLimitResult:
         now = now if now is not None else time.time()
@@ -406,20 +441,25 @@ class _RedisStore:
         try:
             self._client.zremrangebyscore(key, 0, now - window_seconds)
             count = self._client.zcard(key)
+            oldest = self._client.zrange(key, 0, 0, withscores=True)
         except Exception as e:  # noqa: BLE001
             raise RateLimitStoreError(str(e)) from e
         remaining = max(0, limit - int(count))
-        return RateLimitResult(int(count) < limit, limit, remaining, now + window_seconds, window_seconds)
+        reset_at = (float(oldest[0][1]) + window_seconds) if oldest else now + window_seconds
+        return RateLimitResult(int(count) < limit, limit, remaining, reset_at, max(0, int(reset_at - now)))
 
-    def try_lock(self, key: str, ttl_seconds: int, now: Optional[float] = None) -> bool:
+    def try_lock(self, key: str, ttl_seconds: int, now: Optional[float] = None, owner: Optional[str] = None) -> bool:
         try:
-            return bool(self._client.set(f"lock:{key}", "1", nx=True, ex=ttl_seconds))
+            return bool(self._client.set(f"lock:{key}", owner or "1", nx=True, ex=ttl_seconds))
         except Exception as e:  # noqa: BLE001
             raise RateLimitStoreError(str(e)) from e
 
-    def release_lock(self, key: str) -> None:
+    def release_lock(self, key: str, owner: Optional[str] = None) -> None:
         try:
-            self._client.delete(f"lock:{key}")
+            if owner is not None:
+                self._unlock_script(keys=[f"lock:{key}"], args=[owner])
+            else:
+                self._client.delete(f"lock:{key}")
         except Exception as e:  # noqa: BLE001
             logger.error("Failed to release lock %s: %s", key, e)
 
@@ -505,9 +545,11 @@ def peek(policy_name: str, identity: str, now: Optional[float] = None) -> RateLi
         return _fallback_result(policy, now=now)
 
 
-def try_lock(key: str, ttl_seconds: int = RUN_LOCK_TTL_SECONDS, now: Optional[float] = None) -> bool:
+def try_lock(
+    key: str, ttl_seconds: int = RUN_LOCK_TTL_SECONDS, now: Optional[float] = None, owner: Optional[str] = None
+) -> bool:
     try:
-        acquired = _store().try_lock(key, ttl_seconds, now=now)
+        acquired = _store().try_lock(key, ttl_seconds, now=now, owner=owner)
         if not acquired:
             metrics.RATE_LIMIT_REJECTIONS.labels("client_run_lock").inc()
         return acquired
@@ -518,9 +560,9 @@ def try_lock(key: str, ttl_seconds: int = RUN_LOCK_TTL_SECONDS, now: Optional[fl
         return False
 
 
-def release_lock(key: str) -> None:
+def release_lock(key: str, owner: Optional[str] = None) -> None:
     try:
-        _store().release_lock(key)
+        _store().release_lock(key, owner=owner)
     except RateLimitStoreError as e:
         logger.error("Rate limit store error (release_lock) on key=%s: %s", key, e)
 

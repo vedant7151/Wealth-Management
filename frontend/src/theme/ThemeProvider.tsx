@@ -1,18 +1,13 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { fetchThemePreference, saveThemePreference } from '../lib/api';
 import { ThemeContext, type Theme } from './ThemeContext';
 
-const STORAGE_KEY = 'wealth-agent-theme';
+type GetToken = () => Promise<string | null>;
 
 function getInitialTheme(): Theme {
   if (typeof document !== 'undefined') {
     const attr = document.documentElement.getAttribute('data-theme');
     if (attr === 'light' || attr === 'dark') return attr;
-  }
-  try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored === 'light' || stored === 'dark') return stored;
-  } catch {
-    // localStorage unavailable (private browsing, etc.) - fall through
   }
   if (typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches) {
     return 'dark';
@@ -20,19 +15,43 @@ function getInitialTheme(): Theme {
   return 'light';
 }
 
-export function ThemeProvider({ children }: { children: ReactNode }) {
+interface ThemeProviderProps {
+  children: ReactNode;
+  getToken?: GetToken;
+  /** When false (e.g. Clerk signed-out gate), skips reading/writing the DB. */
+  persist?: boolean;
+}
+
+export function ThemeProvider({ children, getToken, persist = true }: ThemeProviderProps) {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
+  const getTokenRef = useRef(getToken);
+
+  useEffect(() => {
+    getTokenRef.current = getToken;
+  }, [getToken]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    try {
-      localStorage.setItem(STORAGE_KEY, theme);
-    } catch {
-      // ignore write failures
-    }
   }, [theme]);
 
-  const toggleTheme = () => setTheme((current) => (current === 'light' ? 'dark' : 'light'));
+  useEffect(() => {
+    if (!persist) return;
+    let cancelled = false;
+    fetchThemePreference(getTokenRef.current).then((saved) => {
+      if (!cancelled && saved) setTheme(saved);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [persist]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((current) => {
+      const next: Theme = current === 'light' ? 'dark' : 'light';
+      if (persist) void saveThemePreference(next, getTokenRef.current);
+      return next;
+    });
+  }, [persist]);
 
   return <ThemeContext.Provider value={{ theme, toggleTheme }}>{children}</ThemeContext.Provider>;
 }

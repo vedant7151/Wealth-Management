@@ -36,7 +36,17 @@ PURGE_TARGETS = (
 )
 ALLOWED_TABLES = frozenset(t for t, _, _ in PURGE_TARGETS)
 PROTECTED_TABLES = frozenset(
-    {"ClientProfile", "Briefing", "Citation", "BriefingRevision", "AuditLog", "RunLog", "Holding", "DeliveryLog"}
+    {
+        "ClientProfile",
+        "Briefing",
+        "Citation",
+        "BriefingRevision",
+        "AuditLog",
+        "RunLog",
+        "Holding",
+        "DeliveryLog",
+        "UserPreference",
+    }
 )
 BATCH_SIZE = 5000
 MAX_BATCHES_PER_TABLE = 200

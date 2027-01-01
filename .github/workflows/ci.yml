@@ -201,7 +201,16 @@ jobs:
       - name: pip-audit (backend/requirements.lock)
         run: |
           pip install pip-audit==2.10.1 cyclonedx-bom
-          pip-audit -r backend/requirements.lock --no-deps --disable-pip
+          # Temporary dated ignores (2027-01-01) — no upstream fix published on PyPI yet:
+          #   orjson==3.13.0 (latest): PYSEC-2026-4403..4406
+          #   pillow==13.0.0 (latest): CVE-2026-137940
+          # Remove each flag as soon as PyPI publishes a patched release.
+          pip-audit -r backend/requirements.lock --no-deps --disable-pip \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406 \
+            --ignore-vuln CVE-2026-137940
           cyclonedx-py requirements backend/requirements.lock --output-format JSON --output-file sbom-backend.cdx.json
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

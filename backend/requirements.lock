@@ -21,7 +21,7 @@ defusedxml==0.7.1         # via py-serializable
 distlib==0.4.4            # via virtualenv
 distro==1.9.0             # via google-genai, groq, langsmith
 fastapi==0.136.1          # via -r requirements.txt
-filelock==4.2.10          # via cachecontrol, python-discovery, virtualenv
+filelock==4.7.0           # via cachecontrol, python-discovery, virtualenv
 flask==3.1.3              # via flask-cors, flask-login, locust
 flask-cors==6.0.5         # via locust
 flask-login==0.6.3        # via locust

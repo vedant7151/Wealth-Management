@@ -280,7 +280,8 @@ def test_statement_timeout_falls_back_for_standins_without_tx():
 
 def test_agent_vector_queries_go_through_the_timeout_helper():
     src = (BACKEND / "agent.py").read_text(encoding="utf-8")
-    assert src.count("db_utils.query_with_timeout(") == 2
+    # 3 guarded queries: SearchCache lookup, dense pgvector search, and FTS/BM25 search.
+    assert src.count("db_utils.query_with_timeout(") == 3
     assert not re.search(r"db\.query_raw\(\s*f?\"\"\"\s*SELECT[^\"]*<->", src)
 
 

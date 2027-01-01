@@ -43,6 +43,8 @@ ROUTES = [
     ("briefing-deliver", "POST", "/api/briefings/b1/deliver", {"json": {"recipient": "a@allowed.test"}}, "resource"),
     ("review-queue", "GET", "/api/review-queue", {}, "list"),
     ("me-limits", "GET", "/api/me/limits", {}, "me"),
+    ("me-preferences-get", "GET", "/api/me/preferences", {}, "me"),
+    ("me-preferences-patch", "PATCH", "/api/me/preferences", {"json": {"theme": "dark"}}, "me"),
     ("admin-usage", "GET", "/api/admin/usage", {}, "admin"),
     # client DELETE last: it removes the fixture client
     ("client-delete", "DELETE", "/api/clients/c1", {}, "resource"),

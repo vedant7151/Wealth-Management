@@ -22,6 +22,52 @@ It prepares the research; the advisor stays in charge. It does not trade, manage
 6. **Writes & verifies compliance:** Gemini drafts the briefing (falling back to Groq `qwen/qwen3.8-27b` with retries, HTTP timeouts, and circuit breakers). Deterministic rules and an LLM judge check every revision; rules always veto the judge and uncertain drafts route to human review.
 7. **Human-in-the-loop Review Queue:** Dedicated `Review queue` view (`GET /api/review-queue`) with inline `<mark>` violation span highlights, an interactive `BriefingRevision` line-by-line diff viewer, Approve (requiring a written `override_reason` when violations remain), Reject, Edit & re-check compliance, and PDF export.
 
+## Screenshots
+
+All screenshots below were captured from the live deployed app (`https://wealth-intelligence-lemon.vercel.app`) on **January 1, 2027** during end-to-end verification (mutating checks ran on a temporary `QA Verification` client that was deleted afterward).
+
+### Editorial Landing Pages (Dark & Light Themes)
+
+| Overview (Dark) | Overview (Light — persisted in Postgres) |
+|---|---|
+| ![Overview Dark](docs/screenshots/overview-dark.png) | ![Overview Light](docs/screenshots/overview-light.png) |
+
+| Insights & Research Notes | Methodology & Briefing Sequence |
+|---|---|
+| ![Insights](docs/screenshots/insights.png) | ![Methodology](docs/screenshots/methodology.png) |
+
+#### Live Benchmark Tables on Methodology
+
+![Methodology Evaluation Tables](docs/screenshots/methodology-evals.png)
+
+### Advisory Workspace & Live Multi-Agent Pipeline
+
+| Client Profile (Dark) | Client Profile (Light) |
+|---|---|
+| ![Workspace Profile Dark](docs/screenshots/workspace-profile.png) | ![Workspace Profile Light](docs/screenshots/workspace-light.png) |
+
+| Holdings CSV Upload | Live SSE Run Progress |
+|---|---|
+| ![Holdings CSV Upload](docs/screenshots/workspace-holdings-csv.png) | ![Live Run Progress](docs/screenshots/workspace-live-run.png) |
+
+| Run History & Quota | Generated Morning Briefing |
+|---|---|
+| ![Run History](docs/screenshots/workspace-run-history.png) | ![Generated Morning Briefing](docs/screenshots/workspace-briefing.png) |
+
+#### Admin Usage & Cost Telemetry (Live Provider Calls & Circuit Breakers)
+
+![Usage and Cost Panel](docs/screenshots/workspace-usage-cost.png)
+
+### Human-in-the-Loop Compliance Review Queue
+
+| Unresolved Policy Violations (Rules + LLM Judge) | Inline `<mark>` Span Highlight |
+|---|---|
+| ![Review Queue Violations](docs/screenshots/review-queue-violations.png) | ![Inline Violation Highlight](docs/screenshots/review-queue-highlight.png) |
+
+#### `BriefingRevision` Line Diff & Override Controls (`Rev 2 → Rev 3`)
+
+![Revision Diff and Actions](docs/screenshots/review-queue-diff.png)
+
 ## Measured Evaluation Benchmarks
 
 All numbers below are generated directly from the committed evaluation harness in `eval/` (`python eval/check_thresholds.py` runs in CI with zero live API calls):
@@ -87,6 +133,7 @@ flowchart LR
 backend/    FastAPI API, LangGraph agent, hybrid search, compliance engine, Prisma schema/migrations, SQL indexes
 frontend/   React + TypeScript app, Swiss editorial landing pages, Workspace, Review Queue & diff viewer
 eval/       Offline/cached compliance, retrieval ablation, and faithfulness evaluation harness + thresholds
+docs/       Verified production feature screenshots embedded in this README
 scripts/    CI repository hygiene checks
 render.yaml Render blueprint for the API (and optional scheduler)
 ```

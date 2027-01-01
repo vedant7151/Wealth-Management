@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { fetchReviewQueue } from '../lib/api';
 import { computeLineDiff } from '../lib/diff';
 import type { Briefing, Client, ComplianceViolation } from '../types';
@@ -117,6 +117,16 @@ export function ReviewQueue({ clients, getToken, refreshToken = 0, onCountChange
   const [items, setItems] = useState<Briefing[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [openDiffs, setOpenDiffs] = useState<Record<string, boolean>>({});
+  const onCountChangeRef = useRef(onCountChange);
+
+  useEffect(() => {
+    onCountChangeRef.current = onCountChange;
+  }, [onCountChange]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    onCountChangeRef.current?.(items.length);
+  }, [loaded, items.length]);
 
   useEffect(() => {
     let cancelled = false;
@@ -124,7 +134,6 @@ export function ReviewQueue({ clients, getToken, refreshToken = 0, onCountChange
       if (cancelled) return;
       setItems(rows);
       setLoaded(true);
-      onCountChange?.(rows.length);
     });
     return () => {
       cancelled = true;
@@ -135,14 +144,11 @@ export function ReviewQueue({ clients, getToken, refreshToken = 0, onCountChange
   const clientNameById = new Map(clients.map((c) => [c.id, c.name]));
 
   const handleUpdated = (updated: Briefing) => {
-    setItems((prev) => {
-      const next =
-        updated.status === 'needs_human_review'
-          ? prev.map((b) => (b.id === updated.id ? updated : b))
-          : prev.filter((b) => b.id !== updated.id);
-      onCountChange?.(next.length);
-      return next;
-    });
+    setItems((prev) =>
+      updated.status === 'needs_human_review'
+        ? prev.map((b) => (b.id === updated.id ? updated : b))
+        : prev.filter((b) => b.id !== updated.id)
+    );
     onBriefingUpdated?.(updated);
   };
 

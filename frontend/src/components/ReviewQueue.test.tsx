@@ -96,4 +96,53 @@ describe('ReviewQueue', () => {
     expect(await screen.findByText(/All caught up/i)).toBeInTheDocument();
     expect(onCountChange).toHaveBeenLastCalledWith(0);
   });
+
+  it('refreshes card and clears edit state after Edit & re-check returns a flagged revision', async () => {
+    const edited: Briefing = {
+      ...SAMPLE_ITEM,
+      content: 'Guaranteed returns here.',
+      revisionCount: 3,
+      complianceViolations: [
+        {
+          rule: 'GUARANTEE_CLAIM',
+          severity: 'high',
+          quote: 'Guaranteed returns',
+          why: 'Promissory claim',
+          fix: 'Remove guarantee',
+          span: [0, 18]
+        }
+      ],
+      revisions: [
+        ...SAMPLE_ITEM.revisions,
+        {
+          revisionIndex: 3,
+          content: 'Guaranteed returns here.',
+          violations: [{ rule: 'GUARANTEE_CLAIM', quote: 'Guaranteed returns', why: 'Promissory claim', fix: 'Remove guarantee' }],
+          criticModel: 'rules+qwen/qwen3.8-27b',
+          isCompliant: false,
+          createdAt: '2026-12-29T10:05:00Z'
+        }
+      ]
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => [SAMPLE_ITEM] })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => edited });
+    globalThis.fetch = fetchMock;
+    const onCountChange = vi.fn();
+
+    render(<ReviewQueue clients={[{ id: 'c1', name: 'Jordan Chen', portfolio_themes: ['AI'] }]} onCountChange={onCountChange} />);
+    expect(await screen.findByText('Jordan Chen')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit & re-check' }));
+    fireEvent.change(screen.getByDisplayValue(/You should buy NVDA now/), {
+      target: { value: 'Guaranteed returns here.' }
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save & re-check compliance' }));
+
+    expect(await screen.findByText('Guaranteed returns')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Re-checking/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Edit & re-check' })).toBeInTheDocument();
+    expect(onCountChange).toHaveBeenLastCalledWith(1);
+  });
 });

@@ -382,13 +382,21 @@ def _gemini_call(prompt: str, model: str, json_mode: bool) -> str:
     return response.text or ""
 
 
+GROQ_JSON_MAX_TOKENS = int(os.environ.get("GROQ_JSON_MAX_TOKENS", "900"))
+
+
 def _groq_call(prompt: str, model: str, json_mode: bool) -> str:
-    response = groq_client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.1,
-        response_format={"type": "json_object"} if json_mode else None,
-    )
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.1,
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+        # Groq free-tier qwen/qwen3.8-27b enforces OTPM=1000; cap structured JSON
+        # calls below that ceiling so judge/query requests are not rejected 429.
+        kwargs["max_tokens"] = GROQ_JSON_MAX_TOKENS
+    response = groq_client.chat.completions.create(**kwargs)
     return response.choices[0].message.content or ""
 
 

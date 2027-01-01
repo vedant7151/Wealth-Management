@@ -56,6 +56,7 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
 
   const handleSelectClient = useCallback((id: string) => {
     setBriefingError(null);
+    setBriefingData((prev) => (prev && prev.client.id === id ? prev : null));
     setSelectedClientId(id);
   }, []);
 
@@ -89,9 +90,6 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
     fetchServerDemoMode().then((mode) => {
       if (!cancelled) setServerDemoMode(mode);
     });
-    fetchReviewQueue(getToken).then((rows) => {
-      if (!cancelled) setReviewCount(rows.length);
-    });
     return () => {
       cancelled = true;
     };
@@ -99,6 +97,17 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
     // identity on every render, which would otherwise refetch in a loop.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchReviewQueue(getToken).then((rows) => {
+      if (!cancelled) setReviewCount(rows.length);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewRefresh]);
 
   useEffect(() => {
     if (!selectedClientId) return;
@@ -132,8 +141,11 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
   };
 
   const handleClientDeleted = async () => {
+    setSelectedClientId(null);
     setBriefingData(null);
+    setBriefingError(null);
     setActiveRun(null);
+    setReviewRefresh((n) => n + 1);
     await reloadClients();
   };
 
@@ -174,10 +186,17 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
     [activeRun?.clientId]
   );
 
-  const handleBriefingUpdated = useCallback((updated: Briefing) => {
+  const handleReviewBriefingUpdated = useCallback((updated: Briefing) => {
     setBriefingData((prev) =>
       prev ? { ...prev, briefings: prev.briefings.map((b) => (b.id === updated.id ? updated : b)) } : prev
     );
+  }, []);
+
+  const handleWorkspaceBriefingUpdated = useCallback((updated: Briefing) => {
+    setBriefingData((prev) =>
+      prev ? { ...prev, briefings: prev.briefings.map((b) => (b.id === updated.id ? updated : b)) } : prev
+    );
+    setReviewRefresh((n) => n + 1);
   }, []);
 
   const lastUpdated = briefingData?.briefings[0]
@@ -249,7 +268,7 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
             getToken={getToken}
             refreshToken={reviewRefresh}
             onCountChange={setReviewCount}
-            onBriefingUpdated={handleBriefingUpdated}
+            onBriefingUpdated={handleReviewBriefingUpdated}
           />
         ) : (
           <>
@@ -343,7 +362,7 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
           <p className="state-message">No briefings have been generated yet for this client.</p>
         )}
 
-        <div className="briefings-list">
+        <div key={selectedClientId ?? 'none'} className="briefings-list">
           <AnimatePresence mode="popLayout">
             {briefingData?.briefings.map((briefing, index) => (
               <BriefingCard
@@ -351,7 +370,7 @@ function DashboardContent({ getToken, authArea }: DashboardContentProps) {
                 briefing={briefing}
                 index={index}
                 getToken={getToken}
-                onBriefingUpdated={handleBriefingUpdated}
+                onBriefingUpdated={handleWorkspaceBriefingUpdated}
               />
             ))}
           </AnimatePresence>

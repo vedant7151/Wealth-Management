@@ -26,9 +26,16 @@ export function HoldingsUpload({ clientId, getToken }: HoldingsUploadProps) {
 
   useEffect(() => {
     let cancelled = false;
-    fetchHoldings(clientId, getToken).then((rows) => {
-      if (!cancelled) setHoldings(rows);
-    });
+    fetchHoldings(clientId, getToken)
+      .then((rows) => {
+        if (!cancelled) {
+          setHoldings(rows);
+          setError(null);
+        }
+      })
+      .catch(() => {
+        // Ignore transient cancellations or 404s while switching/deleting clients.
+      });
     return () => {
       cancelled = true;
     };

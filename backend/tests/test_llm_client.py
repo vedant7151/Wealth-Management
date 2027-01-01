@@ -389,3 +389,28 @@ def test_importing_llm_client_needs_no_provider_keys_and_failure_is_at_use():
         timeout=120,
     )
     assert "imported" in r.stdout, r.stderr[-300:]
+
+
+def test_groq_call_caps_max_tokens_for_json_mode_under_free_tier_otpm(monkeypatch):
+    from types import SimpleNamespace
+
+    captured = []
+
+    def fake_create(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))])
+
+    monkeypatch.setattr(
+        llm_client,
+        "groq_client",
+        SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create))),
+    )
+
+    llm_client._groq_call("judge prompt", "qwen/qwen3.8-27b", True)
+    llm_client._groq_call("writer prompt", "qwen/qwen3.8-27b", False)
+
+    assert captured[0]["response_format"] == {"type": "json_object"}
+    assert captured[0]["max_tokens"] == llm_client.GROQ_JSON_MAX_TOKENS
+    assert captured[0]["max_tokens"] <= 1000
+    assert "response_format" not in captured[1]
+    assert "max_tokens" not in captured[1]

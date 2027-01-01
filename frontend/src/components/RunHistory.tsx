@@ -64,10 +64,14 @@ export function RunHistory({ clientId, getToken, onSelectBriefing, refreshToken,
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const rows = await fetchRuns(clientId, getToken);
-      if (!cancelled) {
-        setRunLogs(rows);
-        setLoaded(true);
+      try {
+        const rows = await fetchRuns(clientId, getToken);
+        if (!cancelled) {
+          setRunLogs(rows);
+          setLoaded(true);
+        }
+      } catch {
+        // Ignore transient cancellations or 404s while switching/deleting clients.
       }
     })();
     return () => {
